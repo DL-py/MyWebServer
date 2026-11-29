@@ -12,7 +12,7 @@ tags: ["C++", "HTTP Server", "Epoll", "多线程", "架构设计"]
 
 ## 一、项目概述
 
-MyWebServer 是一个基于 **C/C++** 实现的轻量级 HTTP 服务器，旨在构建个人博客网站，支持用户浏览文章、发表评论等交互功能。服务器采用 **Epoll I/O 多路复用 + 线程池** 的并发模型，能够在单机环境下高效处理大量并发连接。
+MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿触发驱动网络事件、POSIX 线程池执行请求处理，并借助 zlib 与 libconfig 完成运行时压缩和配置解析；功能上支持静态资源托管、条件缓存、gzip、CGI 与用户管理。
 
 ### 核心特性
 
@@ -20,13 +20,13 @@ MyWebServer 是一个基于 **C/C++** 实现的轻量级 HTTP 服务器，旨在
 |------|------|
 | I/O 模型 | Epoll + 边沿触发 (ET) + EPOLLONESHOT + 非阻塞 I/O |
 | 并发模型 | 半同步/半异步线程池（Leader/Worker 模式） |
-| HTTP 协议 | HTTP/1.1 GET/POST/HEAD；协商缓存（ETag/Last-Modified → 304）；Connection: keep-alive |
+| HTTP 协议 | HTTP/1.1 GET/POST/HEAD；协商缓存（ETag/Last-Modified → 304）；Connection: keep-alive（显式 opt-in） |
 | 配置管理 | 基于 libconfig 的结构化配置 |
 | 路由管理 | 基于请求方法的分发 |
-| 静态资源 | HTML/CSS/JS/图片等文件服务（mmap 零拷贝），目录 301、点路径 403、404 页面 |
+| 静态资源 | HTML/CSS/JS/图片等文件服务（mmap 读取后复制进响应体），目录 301、点路径 403、404 页面 |
 | 缓存与压缩 | 强 ETag（内容哈希）、条件请求 304、运行时 gzip（可配置阈值与缓存） |
 | CGI 扩展 | 支持 Python CGI 脚本（已实现） |
-| 用户管理 | MySQL 数据库 + SHA-256 加盐哈希（设计阶段） |
+| 用户管理 | MySQL 数据库 + PBKDF2-HMAC-SHA256，`/api/auth/*` 注册 / 登录 / 资料 / 注销（`db.enabled = false` 时返回 503） |
 | 日志系统 | 多级别运行时日志与逐请求 ACCESS 行 |
 
 ---
@@ -36,52 +36,59 @@ MyWebServer 是一个基于 **C/C++** 实现的轻量级 HTTP 服务器，旨在
 ### 2.1 架构分层图
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         主事件循环 (main)                        │
-│                Epoll 事件监听 → 连接分配 → 线程池调度              │
-├─────────────────────────────────────────────────────────────────┤
-│                      HTTP 连接层 (HttpConn)                      │
-│         读缓冲 → 请求解析 → 路由分发 → 业务处理 → 响应构建 → 写缓冲    │
-├───────────────┬───────────────┬───────────────┬─────────────────┤
-│  HTTP 消息层   │   路由管理层   │  业务处理层    │   基础设施层      │
-│───────────────│───────────────│───────────────│─────────────────│
-│ HttpRequest   │   Router      │ http_handler   │ Config (libconfig)│
-│ HttpResponse  │   (方法分发)    │ handler_simple │ Logger (运行日志)  │
-│ RequestParser │               │ handler_cgi*    │ Asset (静态资源)   │
-│ ResponseParser│               │ user_handler*   │ ThreadPool (线程)  │
-│ RequestMethod │               │                │ Locker (同步原语)  │
-│ ResponseCode  │               │                │ Global (全局实例)  │
-└───────────────┴───────────────┴───────────────┴─────────────────┘
++-------------------------------------------------------------------+
+| main: epoll loop -> accept -> dispatch to thread pool             |
++-------------------------------------------------------------------+
+| HttpConn: read buffer -> parse -> route -> handle -> write buffer |
++---------------+----------------+----------------+-----------------+
+| HTTP messages | Routing        | Business       | Infrastructure  |
++---------------+----------------+----------------+-----------------+
+| HttpRequest   | Router         | http_handler   | Config          |
+| HttpResponse  | (method-based) | handler_simple | Logger          |
+| ReqParser     |                | handler_cgi    | Asset           |
+| RespParser    |                | user_handler   | ThreadPool      |
+| Method        |                |                | Locker / Global |
++---------------+----------------+----------------+-----------------+
 ```
 
-> *标注 \* 表示在设计阶段、尚未完全实现的模块。*
-
-### 2.2 请求处理流程图
+### 2.2 请求处理流程与数据流
 
 ```
-浏览器/客户端
-     │
-     ▼
-┌──────────┐   ┌──────────────┐   ┌────────────────┐   ┌──────────────────┐
-│  Epoll   │──▶│ HttpConn     │──▶│ HttpRequest    │──▶│ Router::route()  │
-│ 事件循环  │   │ ::bufferRead │   │ Parser::parse  │   │ 方法+URL 分发     │
-└──────────┘   └──────────────┘   └────────────────┘   └────────┬─────────┘
-     ▲                                                           │
-     │                                                    ┌──────▼──────┐
-     │                                                    │ http_handler │
-     │                                                    │ handler_pre  │
-     │                                                    │ handler      │
-     │                                                    │ handler_post │
-     │                                                    └──────┬──────┘
-     │                                                           │
-┌─────┴──────┐   ┌──────────────┐   ┌────────────────┐          │
-│ HttpConn   │◀──│ HttpConn     │◀──│ HttpResponse   │◀─────────┘
-│ ::buffer   │   │ ::process    │   │ Parser::parse  │
-│ Write      │   │ (响应构建)    │   │ (构建响应报文)   │
-└────────────┘   └──────────────┘   └────────────────┘
-     │
-     ▼
-浏览器/客户端 收到 HTTP 响应
++-----------------------------------------------------------------+
+| client / browser                                                |
++--------------------------------+--------------------------------+
+                                 | HTTP request (TCP)
+                                 v
++-----------------------------------------------------------------+
+| main(): epoll_wait -> dispatch                                  |
+|   listenfd readable  -> accept -> initConn                      |
+|   connfd EPOLLIN     -> bufferRead -> pool->append              |
+|   connfd EPOLLOUT    -> bufferWrite -> resetConn                |
++--------------------------------+--------------------------------+
+                                 | pool->append(conn)
+                                 v
++-----------------------------------------------------------------+
+| worker thread: sem.wait() -> conn->process()                    |
++--------------------------------+--------------------------------+
+                                 | conn->process()
+                                 v
++-----------------------------------------------------------------+
+| HttpConn::process()                                             |
+|   readBuffer                                                    |
+|     -> HttpRequestParser: request line, headers, body           |
+|     -> Router::route(): GET/HEAD -> handler_simple              |
+|     -> http_handler: pre (path/ETag/304/gzip) -> handler        |
+|        (mmap or gzip cache body) -> post (munmap)               |
+|     -> HttpResponseParser: status line, headers, body           |
+|     -> writeBuffer + modfd(EPOLLOUT)                            |
++--------------------------------+--------------------------------+
+                                 | EPOLLOUT
+                                 v
++-----------------------------------------------------------------+
+| HttpConn::bufferWrite(): send chunks -> client                  |
+|   keep-alive? yes -> resetConn, re-register EPOLLIN             |
+|   keep-alive? no  -> closeConn                                  |
++-----------------------------------------------------------------+
 ```
 
 ### 2.3 Epoll 事件注册过程
@@ -89,17 +96,98 @@ MyWebServer 是一个基于 **C/C++** 实现的轻量级 HTTP 服务器，旨在
 服务器启动后的事件注册和流转：
 
 ```
-1. 创建 listenfd → 注册 EPOLLIN（非 ONESHOT）
-2. 新连接到达 → accept → 创建 connfd → 注册 EPOLLIN | EPOLLONESHOT
-3. 可读事件 → bufferRead() 一次性读完 → 提交线程池
-4. 线程处理 → process() 完成后 → modfd 注册 EPOLLOUT
-5. 可写事件 → bufferWrite() 写入 socket → resetConn() 重新注册 EPOLLIN
++-------------------------------------------------------------+
+| startup: create listenfd                                    |
+| register EPOLLIN | EPOLLET | EPOLLRDHUP                     |
++------------------------------+------------------------------+
+                               | client connects
+                               v
++-------------------------------------------------------------+
+| accept -> create connfd                                     |
+| register EPOLLIN | EPOLLET | ONESHOT | RDHUP                |
++------------------------------+------------------------------+
+                               | EPOLLIN readable
+                               v
++-------------------------------------------------------------+
+| HttpConn::bufferRead                                        |
+| read until EAGAIN; one full request                         |
++------------------------------+------------------------------+
+                               | pool->append(conn)
+                               v
++-------------------------------------------------------------+
+| worker thread: conn->process()                              |
+| parse -> route -> handle -> build response                  |
+| modfd(EPOLLOUT | EPOLLET | ONESHOT | RDHUP)                 |
++------------------------------+------------------------------+
+                               | EPOLLOUT writable
+                               v
++-------------------------------------------------------------+
+| HttpConn::bufferWrite                                       |
+| send() chunks until complete                                |
++------------------------------+------------------------------+
+                               |
+                               +-- keep-alive: resetConn
+                               |   register EPOLLIN | EPOLLET | ONESHOT | RDHUP
+                               |
+                               +-- otherwise: closeConn, close(fd)
 ```
 
-**关键设计原则：**
-- 单次触发模式 (EPOLLONESHOT)：每次事件到达并处理后，需要重新注册
-- 一次完整读取：不出现"读一部分-处理一部分-再读一部分"的情况
-- 边沿触发 (ET)：只在内核缓冲区状态变化时通知
+### 2.4 并发模型
+
+```
++-----------------------------------------------------------------+
+| Leader thread (main loop)                                       |
+|   epoll_wait -> dispatch                                        |
+|   listenfd  -> accept -> initConn                               |
+|   EPOLLIN   -> bufferRead -> pool->append                       |
+|   EPOLLOUT  -> bufferWrite -> resetConn                         |
++--------------------------------+--------------------------------+
+                                 | pool->append(conn)
+                                 v
++-----------------------------------------------------------------+
+| task queue: list<HttpConn*>                                     |
++--------------------------------+--------------------------------+
+                                 | sem.wait()
+                                 v
++-----------------------------------------------------------------+
+| worker pool (8 threads)                                         |
+|   sem.wait() -> conn->process()                                 |
+|   build response -> modfd(EPOLLOUT)                             |
++--------------------------------+--------------------------------+
+                                 | EPOLLOUT
+                                 v
++-----------------------------------------------------------------+
+| Leader thread: bufferWrite                                      |
+|   send() -> resetConn or closeConn                              |
++-----------------------------------------------------------------+
+```
+
+连接对象存放在 `HttpConn[]` 连接池，上限 `MAX_FD = 65536`；任务队列长度默认 10000，工作线程默认 8。
+
+### 2.5 关键设计决策
+
+**事件与并发**
+
+- `EPOLLONESHOT`：同一连接任意时刻只被一个 worker 处理，避免并发竞态。
+- 边沿触发（ET）：只在内核缓冲区状态变化时通知，减少重复事件与惊群。
+
+**资源边界**
+
+- 请求缓冲区 10MB：超限拒绝，防止内存耗尽；`std::string` 动态伸缩。
+- 响应分段写入：8KB 分块、单响应 64MB 上限，避免一次性发送阻塞 socket。
+- gzip 有界缓存：32MB 预算按 FIFO 淘汰；压缩不划算的实体记负缓存，避免重复 deflate。
+
+**协议与缓存**
+
+- 内容哈希强 ETag：FNV-1a 64 位，按「路径 + 大小 + 纳秒 mtime」索引复用；部署刷新 mtime 但内容不变仍可 304。
+- 变体 ETag：gzip 表示加 `-gzip` 后缀，统一 `Vary: Accept-Encoding`，避免共享缓存混用两种表示。
+- keep-alive 显式 opt-in：仅 `Connection: keep-alive` 复用；HTTP/1.1 默认持久连接未实现，偏差按决策保留。
+
+**实现与安全**
+
+- mmap 读取：`open` + `fstat` + `mmap`，复用同一 fd，映射后复制进响应体；不是零拷贝。
+- PBKDF2-HMAC-SHA256：16 字节盐、100000 次迭代、32 字节输出；算法与迭代次数入库，便于升级。
+- 模板方法 handler：`handler_pre → handler → handler_post` 三段式，统一业务处理流程。
 
 ---
 
@@ -130,7 +218,7 @@ class HttpRequest {
 | `getHeader() / setHeader()` | 读取/设置请求头字段；字段名大小写不敏感（RFC 9110 §5.1） |
 | `getBody() / setBody()` | 获取/设置请求体 |
 
-同名头部默认首值生效；`Accept-Encoding` 按 RFC 9110 §5.3 以逗号合并（该字段允许重复出现）。
+同名头部默认首值生效；`Accept-Encoding` 与 `Connection` 按 RFC 9110 §5.3 以逗号列表合并（两者都可重复出现）。
 
 #### 3.1.2 HttpResponse — HTTP 响应
 
@@ -310,6 +398,19 @@ class GzipCache {
 - 预算默认 32 MB，由 `asset.gzip_cache_size` 注入；超出预算按插入顺序 FIFO 淘汰，单条超过预算的条目直接拒收
 - 负缓存标记（上限 4096 条）记录「压缩不划算」的实体，避免每次请求重复 deflate
 
+#### 3.2.5 http_protocol — 协议工具
+
+```cpp
+std::string httpDate(std::time_t when);
+bool parseHttpDate(const std::string& value, std::time_t& out);
+bool headerHasToken(const std::string& value, const std::string& token);
+```
+
+- `httpDate` 生成 RFC 1123 / IMF-fixdate 格式（如 `Sun, 29 Nov 2026 11:08:48 GMT`），失败返回空串
+- `parseHttpDate` 接受 IMF-fixdate、RFC 850 与 asctime 三种格式，用于 `If-Modified-Since`；两位年份按「不早于当前时间 50 年」规则解释
+- `headerHasToken` 按逗号拆分、忽略 OWS、大小写不敏感匹配 token；`Connection` 的 `keep-alive` / `close` 判定与响应头生成共用该函数
+- 纯函数、不依赖全局状态，由 `http_protocol_test` 覆盖
+
 ---
 
 ### 3.3 路由管理层 (router/)
@@ -327,10 +428,10 @@ class Router {
 |------|---------|
 | `GET` | `.cgi` → `http_handler_cgi`；其余 → `http_handler_simple` |
 | `HEAD` | 同 GET；`HEAD` 到 `.cgi` → `405` + `Allow: GET, POST` |
-| `POST` | `.cgi` → `http_handler_cgi`；其余 → `400` |
+| `POST` | `/api/auth/*` → `http_user_handler`；`.cgi` → `http_handler_cgi`；其余 → `400` |
 | 其他 | 返回 400 BAD_REQUEST |
 
-`/api/auth/*` 在数据库未启用时直接返回 `503`，不进入 handler。
+`/api/auth/*` 优先于上述方法分发；数据库未启用时直接返回 `503`，不进入 handler。
 
 **设计初衷：** 基于请求方法和 URL 的映射表进行路由，支持模块化扩展。
 
@@ -400,30 +501,46 @@ handler_post() → munmap 释放映射
   7. 超时 5000ms、输出上限 1MB、子进程非零退出均返回 500
 ```
 
-`Is_Repeat` 和 `IsCorrect` 是现有脚本依赖的用户管理占位变量；用户管理模块尚未实现，因此固定为 `0`。
+`Is_Repeat` 和 `IsCorrect` 是 `web/register.cgi`、`web/login.cgi` 这两个旧占位脚本读取的环境变量；当前注册/登录页面直接提交到 `/api/auth/*`，这两个变量固定为 `0`。
 
-#### 3.4.4 用户管理处理（设计阶段）
+#### 3.4.4 用户管理处理（已实现）
 
-基于 MySQL 的用户系统：
+用户管理由 `http_user_handler` 提供，统一挂在 `/api/auth/` 下；`db.enabled = false` 时 Router 直接返回 503。
 
-**用户基础信息表 `user_basic_info`：**
+**接口：**
+
+| 方法 | 路径 | 请求体 | 成功响应 | 失败 |
+|------|------|--------|----------|------|
+| POST | `/api/auth/register` | `application/x-www-form-urlencoded`：`user`、`password`、`confirm`、`hobby`、`sex`、`introduction`、`address` | `302` → `/api/auth/me`，并下发 `Set-Cookie: session=...` | `400` 参数不合法、`409` 用户名已存在、`500` |
+| POST | `/api/auth/login` | `user`、`password` | `302` → `/api/auth/me`，并下发会话 cookie | `400` 缺字段、`401` 用户不存在或密码错误 |
+| POST | `/api/auth/logout` | 无 | `302` → `/welcome.html`，清除 cookie | — |
+| GET | `/api/auth/me` | 无，需会话 cookie | `200`，HTML 个人资料页 | `401` 未登录 |
+
+`db.enabled = false` 时所有 `/api/auth/*` 请求（含未知子路径）直接返回 `503`；数据库启用后，非对应方法返回 `405`，未知子路径返回 `404`。
+
+**用户基础信息表 `user_basic_info`（`sql/schema.sql`）：**
 
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `user_id` | INT UNSIGNED AUTO_INCREMENT PK | 用户 ID |
-| `user_name` | VARCHAR(32) UNIQUE NOT NULL | 用户昵称 |
-| `hashed_password` | VARBINARY(32) NOT NULL | SHA-256 密码哈希 |
+| `user_name` | VARCHAR(32) UNIQUE NOT NULL | 用户名 |
+| `hashed_password` | VARBINARY(32) NOT NULL | PBKDF2 派生哈希 |
 | `salt` | VARBINARY(16) NOT NULL | 随机盐值 |
-| `hash_algo` | VARCHAR(32) NOT NULL | 哈希算法标识 |
-| `gender` | BOOLEAN | 性别 |
-| `profile` | VARCHAR(1024) | 个人简介 |
-| `created_time` | TIMESTAMP | 注册时间 |
+| `hash_algo` | VARCHAR(32) NOT NULL | 算法标识，当前为 `pbkdf2-sha256` |
+| `iterations` | INT UNSIGNED NOT NULL | 迭代次数，当前为 100000 |
+| `hobby` | VARCHAR(32) NULL | 爱好 |
+| `sex` | VARCHAR(8) NULL | 性别 |
+| `introduction` | VARCHAR(1024) NULL | 个人简介 |
+| `address` | VARCHAR(64) NULL | 地址 |
+| `created_time` | TIMESTAMP DEFAULT CURRENT_TIMESTAMP | 注册时间 |
 
-**安全设计：**
-- SHA-256 + 随机盐值哈希存储
-- 用户名唯一索引
-- 密码复杂度校验（≥8 位，含大小写和特殊字符）
-- 前端/后端双重用户名查重
+**认证与会话：**
+
+- 口令使用 PBKDF2-HMAC-SHA256：16 字节随机盐、100000 次迭代、32 字节输出；算法名与迭代次数入库，便于后续升级
+- 会话令牌为 32 字节随机数（十六进制字符串），存于内存 `SessionStore`，默认 24 小时过期；cookie 带 `HttpOnly; SameSite=Lax; Path=/`
+- 所有 SQL 使用预处理语句绑定参数，避免注入
+- 注册校验用户名、密码、确认密码、`hobby` / `sex` / `address` 白名单与长度，`introduction` 不超过 1024 字节
+- 登录成功与注册成功都直接建立会话；注销时从 `SessionStore` 删除令牌并让 cookie 立即过期
 
 ---
 
@@ -538,186 +655,14 @@ extern Asset globalAsset;     // 全局资源
 
 ---
 
-## 四、数据流图
+## 四、后续计划
 
-### 4.1 完整请求生命周期
+已完成能力与时间见 [`CHANGELOG.md`](../CHANGELOG.md)。
 
-```
-                    ┌──────────────┐
-                    │  浏览器/客户端  │
-                    └──────┬───────┘
-                           │ HTTP Request (TCP)
-    ┌──────────────────────▼──────────────────────────┐
-    │                  main() 事件循环                  │
-    │   epoll_wait() → 事件分发                        │
-    │   ├─ listenfd 可读 → accept → initConn          │
-    │   ├─ connfd EPOLLIN → bufferRead → pool->append │
-    │   └─ connfd EPOLLOUT → bufferWrite → resetConn  │
-    └──────────────────────┬──────────────────────────┘
-                           │ pool->append(conn)
-    ┌──────────────────────▼──────────────────────────┐
-    │              线程池 Worker 线程                   │
-    │   sem.wait() → conn->process()                  │
-    └──────────────────────┬──────────────────────────┘
-                           │
-    ┌──────────────────────▼──────────────────────────┐
-    │              HttpConn::process()                 │
-    │                                                  │
-    │   readBuffer (string)                           │
-    │       │                                          │
-    │       ▼                                          │
-    │   ┌──────────────────┐                          │
-    │   │ HttpRequestParser │                          │
-    │   │ parseRequestLine  │ → method_, url_, version_│
-    │   │ parseHeaders      │ → headers_              │
-    │   │ parseContent      │ → body_                 │
-    │   └────────┬─────────┘                          │
-    │            ▼                                     │
-    │   ┌──────────────────┐                          │
-    │   │   Router::route   │                          │
-    │   │ GET/HEAD → handler│                          │
-    │   │       _simple     │                          │
-    │   └────────┬─────────┘                          │
-    │            ▼                                     │
-    │   ┌──────────────────┐                          │
-    │   │   http_handler    │                          │
-    │   │   handler_pre     │ → 路径/权限、ETag、304、   │
-    │   │                   │   gzip 协商               │
-    │   │   handler         │ → mmap 或压缩缓存体        │
-    │   │   handler_post    │ → munmap                 │
-    │   └────────┬─────────┘                          │
-    │            ▼                                     │
-    │   ┌──────────────────┐                          │
-    │   │HttpResponseParser │                          │
-    │   │ parseStatusLine   │ → HTTP/1.1 200 OK        │
-    │   │ parseHeaders      │ → Content-Type, ...      │
-    │   │ parseContent      │ → 响应体                  │
-    │   └────────┬─────────┘                          │
-    │            ▼                                     │
-    │   writeBuffer (string)                          │
-    │   modfd(epollfd, sockfd, EPOLLOUT)               │
-    └──────────────────────┬──────────────────────────┘
-                           │ EPOLLOUT 事件触发
-    ┌──────────────────────▼──────────────────────────┐
-    │           HttpConn::bufferWrite()                │
-    │   send() 分段写入 socket → 回应浏览器             │
-    │   keep-alive? → resetConn → 注册 EPOLLIN         │
-    │   否则 → closeConn                               │
-    └─────────────────────────────────────────────────┘
-```
+| 工作项 | 状态 | 说明 |
+|--------|------|------|
+| Range / 206 | 待办 | 大文件分段下载 |
+| 统一错误页 | 待办 | 静态资源 404/403、CGI 500 已覆盖，统一错误页待完善 |
+| TLS（HTTPS） | 搁置 | 未内置，建议由 nginx 等反向代理终止 |
+| 压力测试 | 搁置 | 恢复时用 wrk / hey 做基线与容量评估 |
 
----
-
-## 五、目录结构
-
-项目按功能模块组织，主要目录职责如下：
-
-| 目录/文件 | 职责 |
-|-----------|------|
-| `main.cpp` | 程序入口，主事件循环 |
-| `config/` | 基于 libconfig 的配置管理 |
-| `global/` | 全局单例实例 |
-| `logs/` | 多级别运行日志 |
-| `asset/` | 静态资源管理（文档根目录、默认页） |
-| `http_messages/` | HTTP 消息数据结构（请求/响应/状态码/解析器） |
-| `http_utils/` | HTTP 连接、Epoll 工具、ETag 索引（`etag_cache`）、gzip 压缩与缓存（`gzip`） |
-| `router/` | 基于请求方法的分发 |
-| `handler/` | 业务处理器（静态资源、CGI 等） |
-| `tests/` | 集成测试（`hexo_hosting.sh`）与 gzip 单元测试 |
-| `docs/` | 项目文档 |
-
----
-
-## 六、技术栈
-
-| 技术 | 用途 |
-|------|------|
-| C/C++ | 主编程语言 |
-| CMake | 构建系统 |
-| Epoll | Linux I/O 多路复用 |
-| POSIX Threads | 多线程并发 |
-| mmap | 零拷贝文件传输 |
-| zlib | 运行时 gzip 压缩 |
-| libconfig | 结构化配置解析 |
-| MySQL | 用户数据持久化（设计阶段） |
-| Python | CGI 脚本语言（已实现） |
-| SHA-256 | 密码哈希算法 |
-| Postman | API 测试与压力测试 |
-
----
-
-## 七、并发模型
-
-```
-                          ┌─────────────────┐
-                          │   Leader 线程    │
-                          │  (主事件循环)     │
-                          └────────┬────────┘
-                                   │
-                    epoll_wait() 事件分发
-                                   │
-              ┌────────────────────┼────────────────────┐
-              │                    │                    │
-         ┌────▼────┐         ┌────▼────┐         ┌────▼────┐
-         │ accept  │         │ buffer  │         │ buffer  │
-         │ 新连接   │         │ Read    │         │ Write   │
-         └────┬────┘         └────┬────┘         └────▲────┘
-              │                   │                    │
-              │          pool->append()               │
-              │                   │                    │
-              │        ┌──────────▼──────────┐        │
-              │        │     任务队列          │        │
-              │        │  list<HttpConn*>     │        │
-              │        └──────────┬──────────┘        │
-              │                   │                    │
-              │        ┌──────────▼──────────┐        │
-              │        │    线程池 (8线程)     │        │
-              │        │  sem.wait() 等待任务  │        │
-              │        │  conn->process()     ├────────┘
-              │        │  处理完成后注册写事件   │
-              │        └──────────────────────┘
-              │
-              └──────▶ HttpConn[] 连接池 (MAX_FD = 65536)
-```
-
----
-
-## 八、已规划的扩展模块
-
-| 模块 | 状态 | 说明 |
-|------|------|------|
-| CGI 支持 | 已实现 | Python 脚本处理，通过管道传输 HTTP 请求体 |
-| 静态站点托管 | 已实现 | 目录 301、点路径 403、404 页面、编码路径、无数据库启动 |
-| 协商缓存与 HEAD | 已实现 | 强 ETag（内容哈希）、Last-Modified、304、Cache-Control、HEAD |
-| Gzip 压缩 | 已实现 | 运行时 gzip，`Accept-Encoding` 协商、压缩缓存、`Vary`、变体 ETag |
-| 用户管理 | 设计完成 | MySQL + SHA-256，支持注册/登录/注销/信息修改 |
-| Range / 206 | 需求确认 | 大文件分段下载 |
-| TLS（HTTPS） | 需求确认 | 证书与 TLS 终止 |
-| 异常处理 | 需求确认 | 统一异常处理逻辑（资源不存在、无权限等） |
-| 压力测试 | 方案确定 | 基于 Postman 的压力测试与性能分析 |
-
----
-
-## 九、关键设计决策
-
-1. **EPOLLONESHOT 模式**：确保每个 socket 连接在任意时刻仅被一个线程处理，避免竞态条件。
-
-2. **边沿触发 (ET)**：配合非阻塞 I/O，避免惊群效应和重复通知，提升性能。
-
-3. **请求缓冲区上限**：10MB 硬限制，防止内存耗尽攻击；同时使用 `std::string` 动态伸缩，兼顾灵活性。
-
-4. **分段写入**：8KB 分块写入，避免大响应（最大 64MB）一次性发送阻塞 socket。
-
-5. **mmap 零拷贝**：静态文件直接内存映射，减少内核态-用户态数据拷贝。
-
-6. **SHA-256 + 盐值**：密码安全存储，每个用户独立的 16 字节随机盐值。
-
-7. **模板方法模式**：`handler_pre → handler → handler_post` 三段式接口，统一业务处理流程。
-
-8. **内容哈希强 ETag**：FNV-1a 64 位哈希，按「路径 + 文件大小 + 纳秒 mtime」索引复用；`hexo deploy` 刷新 mtime 但内容不变时 ETag 不变，重复访问仍可命中 304。
-
-9. **编码变体独立校验器**：gzip 与 identity 表示使用不同强 ETag（gzip 加 `-gzip` 后缀），并统一发 `Vary: Accept-Encoding`，避免共享缓存把两种表示混用。
-
-10. **keep-alive 为显式 opt-in**：仅当请求 `Connection` 含 `keep-alive` token 才复用连接，HTTP/1.1 默认持久连接未实现（RFC 9112 §9.3 偏差）。代价是浏览器等默认不发该头的 HTTP/1.1 客户端会为每个资源新建连接；本阶段按决策保留该偏差。
-
-11. **有界压缩缓存**：压缩结果按总预算 FIFO 淘汰，键含文件大小与纳秒 mtime；压缩不划算的实体记录负缓存标记，后续重验证直接走 identity 并可正常返回 304。

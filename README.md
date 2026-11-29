@@ -110,4 +110,5 @@ mysql -u myweb -pchange-me mywebserver
 
 - [设计说明书](docs/MyWebServer.md)：架构、模块、协议行为与关键决策
 - [验证与测试手册](docs/VERIFICATION.md)：开发者冒烟、协议行为、缓存压缩、日志退出与单元测试
+- [变更记录](CHANGELOG.md)：按日期汇总功能与结构性变更
 
