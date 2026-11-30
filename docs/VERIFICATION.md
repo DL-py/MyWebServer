@@ -32,45 +32,98 @@
 | `gzip_cache_test` | 压缩、`Accept-Encoding` 协商、缓存键与淘汰 |
 | `http_protocol_test` | `Date`、RFC 850/asctime、Connection token 解析 |
 | `etag_cache_bound_test` | ETag 索引上限与淘汰 |
+| `http_request_parser_test` | 请求行/Header/Body 解析、URL 解码、400 分支 |
+| `http_message_test` | 请求/响应数据存取、状态码映射、方法白名单 |
+| `http_response_parser_test` | 状态行、`Content-Length`/`Date`、Connection 与 304 处理 |
+| `config_test` | 数量/时间后缀解析、非法值与溢出 |
+| `cgi_exec_args_test` | CGI argv/envp 构建、移动后指针有效 |
+| `etag_cache_test` | ETag 引号格式、内容变化、缺失文件 |
 
-用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 12 个。
+用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 48 个。
 
 ## 4. L2 集成测试
 
 `test/integration_test.py` 对临时 `doc_root` 启动真实服务实例（随机端口、`db.enabled=false`），按需为不同配置或会终止进程的用例单独起实例。每个实例拥有独立配置与日志文件。
 
-用例按行为分组（共 29 个）：
+共 29 个用例，按行为分组如下。
 
-| 分组 | 用例 | 期望摘要 |
-|------|------|----------|
-| CGI | `cgi-get` | GET 转发到脚本，方法可见 |
-| | `cgi-post` / `cgi-post-empty` | POST 正文/空正文正确传递 |
-| | `cgi-failure-500` | 脚本非零退出返回 500 |
-| | `cgi-head-405` | HEAD 不允许，`Allow` 含 GET |
-| | `cgi-output-limit-500` | 输出超限返回 500 |
-| 方法与状态码 | `post-static-400` | 静态资源拒绝 POST |
-| | `unsupported-method-400` | 未知方法返回 400 |
-| | `malformed-request-400` | 畸形请求行返回 400 |
-| | `not-found-404` | 缺失路径返回 404 与自定义页 |
-| | `dir-redirect-301` | 目录补尾斜杠并保留查询 |
-| 路径穿越 | `path-dotfile-403` | 点路径返回 403 |
-| | `path-parent-403` | `../` 返回 403 |
-| | `path-encoded-traversal` | 编码穿越不放行，不泄露根外文件 |
-| 缓存 | `etag-identity-304` | identity ETag 命中 304 |
-| | `gzip-304` | gzip 变体 ETag 命中 304 |
-| gzip | `gzip-negotiation` | 大文本返回 `Content-Encoding: gzip` 与 `Vary` |
-| | `gzip-small-identity` | 低于阈值不压缩 |
-| | `gzip-etag-differs` | gzip 与 identity 的 ETag 不同 |
-| 连接 | `keepalive-reuse` | 显式 keep-alive 复用连接 |
-| | `close-without-keepalive` | 无 `Connection` 头响应后关闭 |
-| HEAD | `head-length-matches-get` | HEAD 无正文且 `Content-Length` 与 GET 一致 |
-| 日志 | `access-log` | 请求产生 `ACCESS` 行 |
-| | `access-log-disabled` | 关闭后不产生 `ACCESS` 行 |
-| 并发与异常 | `concurrency-8` | 8 并发全部 200 |
-| | `client-abort-rdhup` | 客户端半途关闭后服务仍可用 |
-| | `abort-mid-download` | 下载中途断开后服务仍可用 |
-| 退出 | `sigterm-graceful` | SIGTERM 退出码 0，日志含 `server stopped` |
-| | `idle-shutdown-fast` | 空闲连接下退出 < 2s，`remaining connections: 0` |
+### 4.1 CGI
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `cgi-get` | GET 转发到脚本，方法可见 |
+| `cgi-post` / `cgi-post-empty` | POST 正文/空正文正确传递 |
+| `cgi-failure-500` | 脚本非零退出返回 500 |
+| `cgi-head-405` | HEAD 不允许，`Allow` 含 GET |
+| `cgi-output-limit-500` | 输出超限返回 500 |
+
+### 4.2 方法与状态码
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `post-static-400` | 静态资源拒绝 POST |
+| `unsupported-method-400` | 未知方法返回 400 |
+| `malformed-request-400` | 畸形请求行返回 400 |
+| `not-found-404` | 缺失路径返回 404 与自定义页 |
+| `dir-redirect-301` | 目录补尾斜杠并保留查询 |
+
+### 4.3 路径穿越
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `path-dotfile-403` | 点路径返回 403 |
+| `path-parent-403` | `../` 返回 403 |
+| `path-encoded-traversal` | 编码穿越不放行，不泄露根外文件 |
+
+### 4.4 缓存
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `etag-identity-304` | identity ETag 命中 304 |
+| `gzip-304` | gzip 变体 ETag 命中 304 |
+
+### 4.5 gzip
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `gzip-negotiation` | 大文本返回 `Content-Encoding: gzip` 与 `Vary` |
+| `gzip-small-identity` | 低于阈值不压缩 |
+| `gzip-etag-differs` | gzip 与 identity 的 ETag 不同 |
+
+### 4.6 连接
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `keepalive-reuse` | 显式 keep-alive 复用连接 |
+| `close-without-keepalive` | 无 `Connection` 头响应后关闭 |
+
+### 4.7 HEAD
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `head-length-matches-get` | HEAD 无正文且 `Content-Length` 与 GET 一致 |
+
+### 4.8 日志
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `access-log` | 请求产生 `ACCESS` 行 |
+| `access-log-disabled` | 关闭后不产生 `ACCESS` 行 |
+
+### 4.9 并发与异常
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `concurrency-8` | 8 并发全部 200 |
+| `client-abort-rdhup` | 客户端半途关闭后服务仍可用 |
+| `abort-mid-download` | 下载中途断开后服务仍可用 |
+
+### 4.10 退出
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `sigterm-graceful` | SIGTERM 退出码 0，日志含 `server stopped` |
+| `idle-shutdown-fast` | 空闲连接下退出 < 2s，`remaining connections: 0` |
 
 退出耗时只断言上界（< 2000ms），不锁定具体区间，以避免 CI 抖动造成假失败。
 
@@ -78,7 +131,7 @@
 
 L3 只承载**无法通过代码实现**的用例，例如需要人工观察可读性或依赖不可控外部环境的行为。
 
-当前 L2 已覆盖全部现有用例，`test/MANUAL_CASES.md` 暂不存在。新增此类用例时，在该文件中按「目的 → 步骤 → 期望 → 判定」记录，并把本文件 §4 的对应条目改为指向它。
+当前 L2 已覆盖全部现有用例，`test/MANUAL_CASES.md` 暂不存在。新增此类用例时，在该文件中按「目的 → 步骤 → 期望 → 判定」记录，并把本文件对应子节（如 §4.1）的条目改为指向它。
 
 ## 6. 运行
 
