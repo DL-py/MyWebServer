@@ -240,6 +240,13 @@ int main( int argc, char* argv[] )
     int listenfd = socket( PF_INET, SOCK_STREAM, 0 );
     assert( listenfd >= 0 );
 
+    /* Edge-triggered listenfd must be drained with accept() until EAGAIN. */
+    int listenFlags = fcntl( listenfd, F_GETFL, 0 );
+    if ( listenFlags >= 0 )
+    {
+        fcntl( listenfd, F_SETFL, listenFlags | O_NONBLOCK );
+    }
+
     /* allow restart while old connections are in TIME_WAIT. */
     int reuse = 1;
     setsockopt( listenfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof( reuse ) );
@@ -263,7 +270,7 @@ int main( int argc, char* argv[] )
         return -1;
     }
 
-    ret = listen( listenfd, 5 );
+    ret = listen( listenfd, SOMAXCONN );
     if (ret < 0)
     {
         LogRecord(logger, LogLevel::LOG_ERR, "listen on %s:%d failed: %s (errno=%d)\n",
@@ -299,21 +306,34 @@ int main( int argc, char* argv[] )
             int sockfd = events[i].data.fd;
             if(sockfd == listenfd)
             {
-                struct sockaddr_in client_address;
-                socklen_t client_addrlength = sizeof(client_address);
-                int connfd = accept(listenfd, (struct sockaddr*)&client_address, &client_addrlength);
-                LogRecord(logger, LogLevel::LOG_INFO, "New connection....  ip: %s , port: %d\n", 
-                                  inet_ntoa(client_address.sin_addr), ntohs(client_address.sin_port));
-                if (connfd < 0)
+                /* Drain the accept queue; a single accept() would strand
+                   simultaneous connections on an edge-triggered listenfd. */
+                while (true)
                 {
-                    LogRecord(logger, LogLevel::LOG_ERR, "New connection error, errno is: %d \n", errno);
-                    continue;
+                    struct sockaddr_in client_address;
+                    socklen_t client_addrlength = sizeof(client_address);
+                    int connfd = accept(listenfd, (struct sockaddr*)&client_address, &client_addrlength);
+                    if (connfd < 0)
+                    {
+                        if (errno == EAGAIN || errno == EWOULDBLOCK)
+                        {
+                            break;
+                        }
+                        if (errno == EINTR)
+                        {
+                            continue;
+                        }
+                        LogRecord(logger, LogLevel::LOG_ERR, "New connection error, errno is: %d \n", errno);
+                        break;
+                    }
+                    LogRecord(logger, LogLevel::LOG_INFO, "New connection....  ip: %s , port: %d\n",
+                              inet_ntoa(client_address.sin_addr), ntohs(client_address.sin_port));
+                    if(HttpConn::userCount >= MAX_FD){
+                        show_error(connfd, "Internal server busy");
+                        continue;
+                    }
+                    users[connfd].initConn(connfd, client_address);
                 }
-                if(HttpConn::userCount >= MAX_FD){
-                    show_error(connfd, "Internal server busy");
-                    continue;
-                }
-                users[connfd].initConn(connfd, client_address);
             }
             else if(events[i].events & ( EPOLLRDHUP | EPOLLHUP | EPOLLERR ))
             {

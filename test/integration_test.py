@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""Integration tests for MyWebServer: CGI, POST, status codes, path traversal,
+concurrency, cache/gzip, logging, shutdown and client-abort events. Starts
+servers against a temporary doc_root fixture; run via ctest.
+
+This file is the single source of truth for integration expectations.
+docs/VERIFICATION.md documents the design only and must not duplicate logic.
+"""
+import http.client
+import pathlib
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+REPO = pathlib.Path(__file__).resolve().parents[1]
+SERVER_SCRIPT = REPO / "shells" / "start-server.sh"
+
+CONFIG = """conn = {{ ip = "127.0.0.1"; port = {port}; }};
+log = {{ log_file_name = "{log}"; log_level = "LOG_INFO"; max_log_size = "16M"; period_timeout = "20m"; access_log = {access_log}; }};
+asset = {{ doc_root = "{doc_root}"; default_page = "index.html"; gzip = {gzip}; gzip_min_size = "1K"; gzip_cache_size = "32M"; }};
+db = {{ enabled = false; }};
+"""
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+ECHO_CGI = """#!/usr/bin/env python3
+import os, sys
+n = int(os.environ.get("CONTENT_LENGTH", "0") or 0)
+data = sys.stdin.buffer.read(n) if n else b""
+sys.stdout.write("Content-Type: text/plain\\r\\n\\r\\n")
+sys.stdout.write("method=" + os.environ.get("REQUEST_METHOD", "") + "\\n")
+sys.stdout.write(data.decode("utf-8", "replace"))
+"""
+
+BOOM_CGI = """#!/usr/bin/env python3
+import sys
+sys.stdout.write("Content-Type: text/plain\\r\\n\\r\\nboom")
+sys.exit(1)
+"""
+
+BIGOUT_CGI = """#!/usr/bin/env python3
+import sys
+sys.stdout.write("Content-Type: text/plain\\r\\n\\r\\n")
+for _ in range(1100):
+    sys.stdout.write("x" * 1024)
+"""
+
+
+def write_fixture(base):
+    site = base / "site"
+    site.mkdir()
+    (site / "dir").mkdir()
+    (site / ".git").mkdir()
+    (site / "index.html").write_text("<html>index</html>", encoding="utf-8")
+    (site / "404.html").write_text("<html>not found</html>", encoding="utf-8")
+    (site / "dir" / "index.html").write_text("<html>dir</html>", encoding="utf-8")
+    (site / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    # compressible text well above gzip_min_size (1K)
+    (site / "big.txt").write_text(("the quick brown fox jumps over the lazy dog\n" * 400),
+                                  encoding="utf-8")
+    # text below gzip_min_size (1K)
+    (site / "small.txt").write_text("tiny\n", encoding="utf-8")
+    (site / "large.bin").write_bytes(b"A" * (1024 * 1024))
+    (base / "secret.txt").write_text("outside-root", encoding="utf-8")
+
+    for name, body in (("echo.cgi", ECHO_CGI), ("boom.cgi", BOOM_CGI),
+                       ("bigout.cgi", BIGOUT_CGI)):
+        path = site / name
+        path.write_text(body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return site
+
+class Server:
+    """One server instance with its own config file and log file.
+
+    overrides: {"gzip": bool, "access_log": bool}. Each instance uses a
+    per-port config/log filename so multiple instances coexist.
+    """
+
+    def __init__(self, base, site, port, overrides=None):
+        self.base = base
+        self.site = site
+        self.port = port
+        self.overrides = overrides or {}
+        self.config = base / ("common.%d.cfg" % port)
+        self.log_file = base / ("rtmsg.%d.log" % port)
+        self.proc = None
+        self.exit_code = None
+        self.exit_elapsed_ms = None
+        self.config.write_text(
+            CONFIG.format(
+                port=port,
+                log=str(self.log_file),
+                doc_root=str(site),
+                access_log="true" if self.overrides.get("access_log", True) else "false",
+                gzip="true" if self.overrides.get("gzip", False) else "false",
+            ),
+            encoding="utf-8",
+        )
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            ["bash", str(SERVER_SCRIPT), "--config", str(self.config)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError("server exited during startup")
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                    return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("server did not become ready")
+
+    def terminate(self):
+        """Send SIGTERM and record exit code and elapsed time."""
+        if self.proc is None:
+            return self.exit_code, self.exit_elapsed_ms
+        started = time.monotonic()
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=3)
+        self.exit_elapsed_ms = (time.monotonic() - started) * 1000.0
+        self.exit_code = self.proc.returncode
+        self.proc = None
+        return self.exit_code, self.exit_elapsed_ms
+
+    def stop(self):
+        self.terminate()
+
+    def read_log(self):
+        try:
+            return self.log_file.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+
+class Ctx:
+    def __init__(self, server, site):
+        self.server = server
+        self.site = site
+        self.port = server.port
+
+
+def http_request(port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.request(method, path, body=body, headers=headers or {"Connection": "close"})
+    resp = conn.getresponse()
+    data = resp.read()
+    result = (resp.status, dict(resp.getheaders()), data.decode("utf-8", "replace"))
+    conn.close()
+    return result
+
+
+def raw_request(port, data):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(data)
+    buf = b""
+    while True:
+        try:
+            chunk = s.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    s.close()
+    return buf
+
+
+def status_of(raw):
+    head = raw.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+    parts = head.split(" ")
+    return int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+
+
+def header(headers, name):
+    for key, value in headers.items():
+        if key.lower() == name.lower():
+            return value
+    return None
+
+
+def read_response(sock):
+    """Read one HTTP response. Returns (status, head_bytes, body_bytes)."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = sock.recv(65536)
+        if not chunk:
+            raise AssertionError("connection closed before response header")
+        data += chunk
+    head, rest = data.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ")[1])
+    length = 0
+    for line in lines[1:]:
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":", 1)[1].strip())
+    while len(rest) < length:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        rest += chunk
+    return status, head, rest
+
+def case_cgi_get(ctx):
+    status, headers, body = http_request(ctx.port, "GET", "/echo.cgi?x=1")
+    assert status == 200, "status %s" % status
+    assert "method=GET" in body, body
+
+
+def case_cgi_post(ctx):
+    headers = {"Content-Type": "text/plain", "Connection": "close"}
+    status, _, body = http_request(ctx.port, "POST", "/echo.cgi", b"hello", headers)
+    assert status == 200, "status %s" % status
+    assert "method=POST" in body and "hello" in body, body
+
+
+def case_cgi_post_empty(ctx):
+    headers = {"Content-Type": "text/plain", "Connection": "close"}
+    status, _, body = http_request(ctx.port, "POST", "/echo.cgi", b"", headers)
+    assert status == 200, "status %s" % status
+    assert "method=POST" in body, body
+
+
+def case_cgi_failure(ctx):
+    status, _, _ = http_request(ctx.port, "GET", "/boom.cgi")
+    assert status == 500, "status %s" % status
+
+
+def case_cgi_head_rejected(ctx):
+    status, headers, _ = http_request(ctx.port, "HEAD", "/echo.cgi")
+    assert status == 405, "status %s" % status
+    assert "GET" in (header(headers, "Allow") or ""), headers
+
+
+def case_cgi_output_limit(ctx):
+    status, _, _ = http_request(ctx.port, "GET", "/bigout.cgi")
+    assert status == 500, "status %s" % status
+
+
+def case_post_static(ctx):
+    headers = {"Content-Type": "text/plain", "Connection": "close"}
+    status, _, _ = http_request(ctx.port, "POST", "/index.html", b"x", headers)
+    assert status == 400, "status %s" % status
+
+
+def case_unsupported_method(ctx):
+    status, _, _ = http_request(ctx.port, "PUT", "/index.html")
+    assert status == 400, "status %s" % status
+
+
+def case_malformed_request(ctx):
+    raw = raw_request(ctx.port, b"GARBAGE\r\n\r\n")
+    assert status_of(raw) == 400, "status %s" % status_of(raw)
+
+
+def case_dotpath(ctx):
+    status, _, _ = http_request(ctx.port, "GET", "/.git/config")
+    assert status == 403, "status %s" % status
+
+
+def case_parent_traversal(ctx):
+    raw = raw_request(ctx.port, b"GET /../secret.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 403, "status %s" % status_of(raw)
+
+
+def case_encoded_traversal(ctx):
+    raw = raw_request(ctx.port, b"GET /%2e%2e/secret.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    status = status_of(raw)
+    assert status in (403, 404), "status %s" % status
+    assert b"outside-root" not in raw
+
+
+def case_not_found(ctx):
+    status, _, body = http_request(ctx.port, "GET", "/missing")
+    assert status == 404, "status %s" % status
+    assert "not found" in body, body
+
+
+def case_dir_redirect(ctx):
+    status, headers, _ = http_request(ctx.port, "GET", "/dir")
+    assert status == 301, "status %s" % status
+    assert header(headers, "Location") == "/dir/", headers
+
+
+def case_concurrency(ctx):
+    results = []
+    lock = threading.Lock()
+
+    def worker():
+        try:
+            status, _, _ = http_request(ctx.port, "GET", "/index.html")
+        except Exception as exc:  # noqa: BLE001
+            status = repr(exc)
+        with lock:
+            results.append(status)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert all(status == 200 for status in results), results[:5]
+
+
+def case_client_abort_rdhup(ctx):
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    sock.sendall(b"GET /index.html HTTP/1.1\r\nHost: t\r\n")
+    sock.close()
+    time.sleep(0.3)
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "status %s" % status
+
+
+def case_abort_mid_download(ctx):
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    sock.sendall(b"GET /large.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    sock.recv(1024)
+    sock.close()
+    time.sleep(0.3)
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "status %s" % status
+
+# --- cache / gzip ---------------------------------------------------------
+
+def case_etag_identity_304(ctx):
+    url = "/index.html"
+    status, headers, _ = http_request(ctx.port, "GET", url)
+    assert status == 200, "status %s" % status
+    etag = header(headers, "ETag")
+    assert etag, headers
+    status2, _, _ = http_request(
+        ctx.port, "GET", url, headers={"If-None-Match": etag, "Connection": "close"})
+    assert status2 == 304, "status %s" % status2
+
+
+def case_gzip_negotiation(ctx):
+    status, headers, _ = http_request(
+        ctx.port, "GET", "/big.txt",
+        headers={"Accept-Encoding": "gzip", "Connection": "close"})
+    assert status == 200, "status %s" % status
+    assert header(headers, "Content-Encoding") == "gzip", headers
+    assert "accept-encoding" in (header(headers, "Vary") or "").lower(), headers
+
+
+def case_gzip_small_identity(ctx):
+    status, headers, _ = http_request(
+        ctx.port, "GET", "/small.txt",
+        headers={"Accept-Encoding": "gzip", "Connection": "close"})
+    assert status == 200, "status %s" % status
+    assert header(headers, "Content-Encoding") is None, headers
+
+
+def case_gzip_etag_differs(ctx):
+    id_headers = http_request(ctx.port, "GET", "/big.txt")[1]
+    gz_headers = http_request(
+        ctx.port, "GET", "/big.txt",
+        headers={"Accept-Encoding": "gzip", "Connection": "close"})[1]
+    id_etag = header(id_headers, "ETag")
+    gz_etag = header(gz_headers, "ETag")
+    assert id_etag and gz_etag, (id_etag, gz_etag)
+    assert id_etag != gz_etag, (id_etag, gz_etag)
+
+
+def case_gzip_304(ctx):
+    url = "/big.txt"
+    headers = {"Accept-Encoding": "gzip", "Connection": "close"}
+    status, h, _ = http_request(ctx.port, "GET", url, headers=headers)
+    assert status == 200, "status %s" % status
+    assert header(h, "Content-Encoding") == "gzip", h
+    etag = header(h, "ETag")
+    assert etag, h
+    status2, _, _ = http_request(
+        ctx.port, "GET", url,
+        headers={"Accept-Encoding": "gzip", "If-None-Match": etag, "Connection": "close"})
+    assert status2 == 304, "status %s" % status2
+
+
+# --- connection reuse / HEAD ---------------------------------------------
+
+def case_keepalive_reuse(ctx):
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    try:
+        for _ in range(2):
+            sock.sendall(b"GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: Keep-Alive\r\n\r\n")
+            status, _, _ = read_response(sock)
+            assert status == 200, "status %s" % status
+    finally:
+        sock.close()
+
+
+def case_close_without_keepalive(ctx):
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    sock.sendall(b"GET /index.html HTTP/1.1\r\nHost: t\r\n\r\n")
+    status, _, _ = read_response(sock)
+    assert status == 200, "status %s" % status
+    sock.settimeout(3)
+    try:
+        closed = sock.recv(1) == b""
+    except ConnectionResetError:
+        closed = True
+    except socket.timeout:
+        closed = False
+    sock.close()
+    assert closed, "server did not close connection without Connection header"
+
+
+def case_head_length_matches_get(ctx):
+    raw = raw_request(
+        ctx.port, b"HEAD /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    content_length = None
+    for line in lines[1:]:
+        if line.lower().startswith(b"content-length:"):
+            content_length = int(line.split(b":", 1)[1].strip())
+    assert content_length is not None, head
+    assert body == b"", body
+    _, _, get_body = http_request(ctx.port, "GET", "/index.html")
+    assert len(get_body.encode("utf-8")) == content_length, (len(get_body), content_length)
+
+# --- logging --------------------------------------------------------------
+
+def case_access_log(ctx):
+    before = ctx.server.read_log()
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "status %s" % status
+    deadline = time.time() + 2.0
+    line = ""
+    while time.time() < deadline:
+        after = ctx.server.read_log()
+        if len(after) > len(before):
+            line = after[len(before):]
+            if "ACCESS " in line:
+                break
+        time.sleep(0.05)
+    assert "ACCESS " in line, line
+
+
+def case_access_log_disabled(ctx):
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "status %s" % status
+    time.sleep(0.2)
+    log = ctx.server.read_log()
+    assert "ACCESS " not in log, log[-500:]
+
+
+# --- shutdown -------------------------------------------------------------
+
+def case_sigterm_graceful(ctx):
+    ctx.server.terminate()
+    assert ctx.server.exit_code == 0, "exit %s" % ctx.server.exit_code
+    log = ctx.server.read_log()
+    last = log.strip().splitlines()[-1] if log.strip() else ""
+    assert "server stopped" in last, last
+
+
+def case_idle_shutdown_fast(ctx):
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    sock.sendall(b"GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: keep-alive\r\n\r\n")
+    status, _, _ = read_response(sock)
+    assert status == 200, "status %s" % status
+    time.sleep(0.3)
+    ctx.server.terminate()
+    sock.close()
+    assert ctx.server.exit_code == 0, "exit %s" % ctx.server.exit_code
+    assert ctx.server.exit_elapsed_ms < 2000, ctx.server.exit_elapsed_ms
+    log = ctx.server.read_log()
+    assert "remaining connections: 0" in log, log[-300:]
+
+# (name, func, config_overrides, isolated)
+# isolated=True gives the case its own server instance (needed for different
+# config or for cases that terminate the process).
+CASES = [
+    ("cgi-get", case_cgi_get, None, False),
+    ("cgi-post", case_cgi_post, None, False),
+    ("cgi-post-empty", case_cgi_post_empty, None, False),
+    ("cgi-failure-500", case_cgi_failure, None, False),
+    ("cgi-head-405", case_cgi_head_rejected, None, False),
+    ("cgi-output-limit-500", case_cgi_output_limit, None, False),
+    ("post-static-400", case_post_static, None, False),
+    ("unsupported-method-400", case_unsupported_method, None, False),
+    ("malformed-request-400", case_malformed_request, None, False),
+    ("path-dotfile-403", case_dotpath, None, False),
+    ("path-parent-403", case_parent_traversal, None, False),
+    ("path-encoded-traversal", case_encoded_traversal, None, False),
+    ("not-found-404", case_not_found, None, False),
+    ("dir-redirect-301", case_dir_redirect, None, False),
+    ("etag-identity-304", case_etag_identity_304, None, False),
+    ("keepalive-reuse", case_keepalive_reuse, None, False),
+    ("close-without-keepalive", case_close_without_keepalive, None, False),
+    ("head-length-matches-get", case_head_length_matches_get, None, False),
+    ("access-log", case_access_log, None, False),
+    ("concurrency-8", case_concurrency, None, False),
+    ("client-abort-rdhup", case_client_abort_rdhup, None, False),
+    ("abort-mid-download", case_abort_mid_download, None, False),
+    ("gzip-negotiation", case_gzip_negotiation, {"gzip": True}, True),
+    ("gzip-small-identity", case_gzip_small_identity, {"gzip": True}, True),
+    ("gzip-etag-differs", case_gzip_etag_differs, {"gzip": True}, True),
+    ("gzip-304", case_gzip_304, {"gzip": True}, True),
+    ("access-log-disabled", case_access_log_disabled, {"access_log": False}, True),
+    ("sigterm-graceful", case_sigterm_graceful, None, True),
+    ("idle-shutdown-fast", case_idle_shutdown_fast, None, True),
+]
+
+
+def run_case(name, func, overrides, isolated, shared, site):
+    if isolated:
+        srv = Server(shared.base, site, free_port(), overrides)
+        srv.start()
+        try:
+            func(Ctx(srv, site))
+        finally:
+            srv.stop()
+    else:
+        func(Ctx(shared, site))
+
+
+def main():
+    base = pathlib.Path(tempfile.mkdtemp(prefix="myweb-integration-"))
+    failures = []
+    try:
+        site = write_fixture(base)
+        shared = Server(base, site, free_port())
+        shared.start()
+        try:
+            for name, func, overrides, isolated in CASES:
+                try:
+                    run_case(name, func, overrides, isolated, shared, site)
+                    print("PASS %s" % name)
+                except Exception as exc:  # noqa: BLE001
+                    failures.append((name, exc))
+                    print("FAIL %s: %s" % (name, exc))
+        finally:
+            shared.stop()
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+    if failures:
+        print("%d/%d integration cases failed" % (len(failures), len(CASES)))
+        return 1
+    print("all %d integration cases passed" % len(CASES))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

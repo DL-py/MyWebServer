@@ -5,7 +5,7 @@
 ## 仓库约定
 
 - master 不自动暂存或提交，除非用户明确要求
-- `test/` 使用 googletest，随仓库维护；新增用例遵循 gtest 规范
+- `test/` 使用 googletest 与 CTest；集成用例为 `test/integration_test.py`
 - 中间设计、计划与审查记录放在 `superpowers/` 或 `.superpowers/`，均已忽略
 - `/home/dl/DL-py.github.io`（hexo 站点根目录）只读，不要修改
 - 修改行为后同步 `docs/MyWebServer.md`，保持文档与代码一致

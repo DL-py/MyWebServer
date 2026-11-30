@@ -5,6 +5,10 @@
 *.a
 *.so
 
+# Python
+__pycache__/
+*.pyc
+
 # 中间设计、计划与审查文档
 /superpowers/
 /.superpowers/

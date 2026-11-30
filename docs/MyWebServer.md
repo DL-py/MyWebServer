@@ -132,6 +132,8 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
                                +-- otherwise: closeConn, close(fd)
 ```
 
+`listenfd` 为边沿触发，每次事件循环内 `accept()` 直到 `EAGAIN`；监听 backlog 使用 `SOMAXCONN`，避免突发连接滞留在队列。
+
 ### 2.4 并发模型
 
 ```
