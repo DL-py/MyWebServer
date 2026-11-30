@@ -1,8 +1,11 @@
-cmake_minimum_required (VERSION 2.8)
+cmake_minimum_required (VERSION 3.14)
 
 project(MyWebServer)
 
+include(CTest)
+
 find_package(ZLIB REQUIRED)
+find_package(Threads REQUIRED)
 
 SET(LIBRARY_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/devel/lib)
 SET(EXECUTABLE_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/devel)
@@ -41,3 +44,17 @@ target_link_libraries(myhttp  http_hanlder)
 target_link_libraries(myhttp  config config++)
 target_link_libraries(myhttp  auth)
 target_link_libraries(myhttp  db ${MYSQLCLIENT_LIB})
+
+if (BUILD_TESTING)
+  include(FetchContent)
+  set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    googletest
+    GIT_REPOSITORY https://github.com/google/googletest.git
+    GIT_TAG release-1.12.1
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(googletest)
+  add_subdirectory(test)
+endif()

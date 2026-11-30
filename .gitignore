@@ -5,10 +5,9 @@
 *.a
 *.so
 
-# 中间设计、计划与测试文档
+# 中间设计、计划与审查文档
 /superpowers/
 /.superpowers/
-/tests/
 
 # 编辑器与系统文件
 .vscode/

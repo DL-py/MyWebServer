@@ -5,7 +5,7 @@
 ## 仓库约定
 
 - master 不自动暂存或提交，除非用户明确要求
-- `tests/` 只作本地验证，不纳入版本库；不要为了跑测试把测试文件加入 git
+- `test/` 使用 googletest，随仓库维护；新增用例遵循 gtest 规范
 - 中间设计、计划与审查记录放在 `superpowers/` 或 `.superpowers/`，均已忽略
 - `/home/dl/DL-py.github.io`（hexo 站点根目录）只读，不要修改
 - 修改行为后同步 `docs/MyWebServer.md`，保持文档与代码一致
@@ -26,10 +26,11 @@ cmake --build build -j4
 ./shells/start-server.sh
 ```
 
-验证：按 `docs/VERIFICATION.md` 执行；提交前至少完成一次 clean build 且无新增告警：
+验证：按 `docs/VERIFICATION.md` 执行；提交前至少完成一次 clean build 且无新增告警，并跑单元测试：
 
 ```bash
 cmake --build build -j4 --clean-first
+ctest --test-dir build --output-on-failure
 ```
 
 ## 环境要点

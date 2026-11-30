@@ -402,23 +402,24 @@ true
 - 有在途响应时最多等待 5 秒，慢客户端也不应导致响应被截断
 - 执行前确保 6380 没有其他实例，脚本已做检查
 
+<a id="unit-tests"></a>
 ### 4.5 单元测试
 
-仅在本地 `tests/` 存在时执行：
+测试源码在 `test/`，使用 googletest；首次配置时由 CMake 通过 FetchContent 拉取 v1.12.1，需要网络。
 
 ```bash
-g++ -std=c++11 -Isrc/http_utils tests/gzip_cache_test.cpp src/http_utils/gzip.cpp -lz -o /tmp/gzip_cache_test && /tmp/gzip_cache_test
-g++ -std=c++11 -Isrc/http_utils tests/http_protocol_test.cpp src/http_utils/http_protocol.cpp -o /tmp/http_protocol_test && /tmp/http_protocol_test
-g++ -std=c++11 -Isrc/http_utils tests/etag_cache_bound_test.cpp src/http_utils/etag_cache.cpp -o /tmp/etag_bound_test && /tmp/etag_bound_test
+cmake -S . -B build
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
 ```
 
-| 测试 | 覆盖内容 | 期望输出 |
-|------|----------|----------|
-| `gzip_cache_test` | 压缩、`Accept-Encoding` 协商、缓存淘汰 | `gzip cache ok` |
-| `http_protocol_test` | `Date`、RFC 850/asctime、Connection token | `http protocol ok` |
-| `etag_cache_bound_test` | ETag 索引上限与淘汰 | `etag bound ok` |
+| 测试 | 覆盖内容 |
+|------|----------|
+| `gzip_cache_test` | 压缩、`Accept-Encoding` 协商、缓存淘汰 |
+| `http_protocol_test` | `Date`、RFC 850/asctime、Connection token |
+| `etag_cache_bound_test` | ETag 索引上限与淘汰 |
 
-`tests/` 不纳入版本库，缺失时跳过本节。
+期望：`ctest` 输出 `100% tests passed`。
 
 ## 5. 回归矩阵
 
@@ -442,6 +443,7 @@ g++ -std=c++11 -Isrc/http_utils tests/etag_cache_bound_test.cpp src/http_utils/e
 | ACCESS | [L1](#case-l1) | 有日志行 |
 | SIGTERM | [Q1](#case-q1) | 退出码 0 |
 | 空闲退出 | [Q2](#case-q2) | 约 300–400ms |
+| 单元测试 | [§4.5](#unit-tests) | `ctest` 全绿 |
 
 ## 6. 常见失败与排查
 
