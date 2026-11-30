@@ -484,7 +484,7 @@ handler_post() → munmap 释放映射
 - 响应带 `Vary: Accept-Encoding`；gzip 表示使用独立强 ETag（`"<hash>-gzip"`），与 identity 表示互不混用
 - `Content-Length` 使用压缩后长度，保持 keep-alive 精确分帧；HEAD 与 GET 共用同一压缩结果
 
-#### 3.4.3 http_handler_cgi — CGI 脚本处理（已实现）
+#### 3.4.3 http_handler_cgi — CGI 脚本处理
 
 在线程池工作线程中通过 `fork + execve` 执行 `doc_root` 下的 Python CGI 脚本：
 
@@ -503,7 +503,7 @@ handler_post() → munmap 释放映射
 
 `Is_Repeat` 和 `IsCorrect` 是 `web/register.cgi`、`web/login.cgi` 这两个旧占位脚本读取的环境变量；当前注册/登录页面直接提交到 `/api/auth/*`，这两个变量固定为 `0`。
 
-#### 3.4.4 用户管理处理（已实现）
+#### 3.4.4 用户管理处理
 
 用户管理由 `http_user_handler` 提供，统一挂在 `/api/auth/` 下；`db.enabled = false` 时 Router 直接返回 503。
 

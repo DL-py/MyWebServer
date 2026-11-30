@@ -1,6 +1,6 @@
 # 变更记录
 
-按日期记录功能与结构性变更，最新在前；架构说明见 `docs/MyWebServer.md`，验证流程见 `docs/VERIFICATION.md`。
+按日期记录真实功能变化节点，最新在前；架构说明见 `docs/MyWebServer.md`，验证流程见 `docs/VERIFICATION.md`。
 
 ## 2026-11-28
 
@@ -18,4 +18,26 @@
 
 ## 2026-11-22
 
-- 用户管理：`/api/auth/register|login|logout|me`、PBKDF2-HMAC-SHA256、内存会话
+- 用户管理：`/api/auth/register|login|logout|me`、PBKDF2-HMAC-SHA256、MySQL 连接池、内存会话
+- CGI 处理重建：独立 CGI handler、请求体管道传输、路径穿越修复、ICO MIME
+- 仓库结构重整：源码收拢到 `src/`，删除早期 `reference/` 参考实现
+
+## 2025-02-16
+
+- 模块补齐：配置 `config/`（libconfig）、日志 `logs/`（C→C++）、全局单例 `global/`、`asset` 静态资源管理；默认配置文件落地
+
+## 2025-01-31
+
+- 请求解析与连接层完善：重写请求解析器、补充响应状态码，移除早期 `ConnPool`
+
+## 2025-01-05
+
+- 模块拆分：`http_utils` / `http_messages` / `router` / `handler`，引入 Router 分发与响应解析
+
+## 2024-04-05
+
+- 整库重写：处理器工厂模式、独立 CGI 与静态资源处理器、新增请求/响应解析模块
+
+## 2024-02-25
+
+- 初始版本：Epoll + 线程池 + 非阻塞 I/O 的 HTTP 服务骨架，含 CGI 注册/登录脚本、静态页面与运行日志；同期切换到 CMake 构建
