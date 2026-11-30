@@ -2,6 +2,13 @@
 
 按日期记录真实功能变化节点，最新在前；架构说明见 `docs/MyWebServer.md`，验证流程见 `docs/VERIFICATION.md`。
 
+## 2026-11-30
+
+- 测试框架：googletest + CTest，CMake FetchContent 拉取 googletest 1.12.1，测试统一置于 `test/`
+- 单元测试：从零搭建 googletest 用例，当前 48 个，覆盖请求/响应解析、消息类、配置解析、CGI 参数、ETag 生成
+- 集成测试：新增 `test/integration_test.py`（29 用例），覆盖 CGI、POST、状态码、路径穿越、gzip/ETag、日志、退出、并发与客户端中断
+- 文档：`docs/VERIFICATION.md` 重构为测试设计说明书，判定逻辑以 `test/` 代码为准
+
 ## 2026-11-28
 
 - 协议加固：`Date` 头、`Connection` token 解析、单次 open + fstat 复用 fd、ETag 索引上限、`ACCESS` 日志、`SIGTERM` / `SIGINT` 优雅退出
