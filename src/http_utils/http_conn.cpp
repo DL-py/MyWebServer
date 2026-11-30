@@ -3,6 +3,70 @@
 #include "http_protocol.hpp"
 
 #include <chrono>
+#include <cctype>
+
+namespace
+{
+long long nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string trimOws(const std::string& value)
+{
+    std::size_t begin = 0;
+    while (begin < value.size() && (value[begin] == ' ' || value[begin] == '\t'))
+    {
+        ++begin;
+    }
+    std::size_t end = value.size();
+    while (end > begin && (value[end - 1] == ' ' || value[end - 1] == '\t'))
+    {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+bool iequalsAscii(const std::string& lhs, const char* rhs)
+{
+    std::size_t i = 0;
+    for (; i < lhs.size() && rhs[i] != '\0'; ++i)
+    {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i])))
+        {
+            return false;
+        }
+    }
+    return i == lhs.size() && rhs[i] == '\0';
+}
+
+bool parseSizeValue(const std::string& text, std::size_t& value)
+{
+    if (text.empty())
+    {
+        return false;
+    }
+    std::size_t parsed = 0;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+        const unsigned int digit = static_cast<unsigned int>(c - '0');
+        if (parsed > (static_cast<std::size_t>(-1) - digit) / 10)
+        {
+            return false;
+        }
+        parsed = parsed * 10 + digit;
+    }
+    value = parsed;
+    return true;
+}
+}  // namespace
 
 int HttpConn::userCount = 0;
 int HttpConn::epollfd = -1;
@@ -58,6 +122,11 @@ void HttpConn::initConn(int fd, const sockaddr_in& addr)
     readBuffer.clear();
     writeBuffer.clear();
 
+    rejectStatus_ = 0;
+    requestActive_ = false;
+    lastActiveMs_ = nowMs();
+    requestStartMs_ = 0;
+
     int error = 0;
     socklen_t len = sizeof( error );
     getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &len);
@@ -96,6 +165,8 @@ void HttpConn::resetConn()
     writePos_ = 0;
     readBuffer.clear();
     writeBuffer.clear();
+    rejectStatus_ = 0;
+    requestActive_ = false;
 }
 
 void HttpConn::closeConn()
@@ -138,6 +209,12 @@ bool HttpConn::bufferRead()
         }
 
         readBuffer.append(buffer, bytesRead);
+        lastActiveMs_ = nowMs();
+        if (!requestActive_)
+        {
+            requestStartMs_ = lastActiveMs_;
+            requestActive_ = true;
+        }
     }
 
     return true;
@@ -173,6 +250,7 @@ bool HttpConn::bufferWrite()
         // send succeed
         bytesToWrite -=  ret;
         writePos += ret;
+        lastActiveMs_ = nowMs();
 
         LogRecord(logger, LogLevel::LOG_DEBUG, "response write pos is %d \n", writePos);
         // send finish
@@ -198,23 +276,49 @@ void HttpConn::process()
     const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     HttpRequest httpRequest;
     HttpResponse httpResponse;
-    HttpRequestParser httpRequestParser(readBuffer);
 
-    httpRequestParser.httpRequestParser(httpRequest, httpResponse);
+    const int rejected = rejectStatus_.exchange(0);
+    bool proceed = false;
 
-    http_handler* handler = Router::route(httpRequest, httpResponse);
-
-    if (handler != nullptr)
+    if (rejected != 0)
     {
-        if (handler->handler_pre(httpRequest, httpResponse))
+        /* A request rejected by the completeness check must not be routed;
+           otherwise a handler could overwrite the error with a 200. */
+        httpResponse.setStatusCodeAndMessage(rejected);
+    }
+    else
+    {
+        HttpRequestParser parser(readBuffer);
+        const HttpRequestParser::ParseResult result = parser.parse(httpRequest, httpResponse);
+
+        if (result == HttpRequestParser::ParseResult::NeedMore)
         {
-            if (handler->handler(httpRequest, httpResponse))
-            {
-                handler->handler_post(httpRequest, httpResponse);
-            }
+            /* Defensive: the main thread should not dispatch incomplete requests. */
+            clearResponsePending();
+            rearmRead();
+            return;
         }
 
-        Router::handlerDestory(handler);
+        proceed = (result == HttpRequestParser::ParseResult::Ok);
+    }
+
+    http_handler* handler = nullptr;
+    if (proceed)
+    {
+        handler = Router::route(httpRequest, httpResponse);
+
+        if (handler != nullptr)
+        {
+            if (handler->handler_pre(httpRequest, httpResponse))
+            {
+                if (handler->handler(httpRequest, httpResponse))
+                {
+                    handler->handler_post(httpRequest, httpResponse);
+                }
+            }
+
+            Router::handlerDestory(handler);
+        }
     }
 
     HttpResponseParser httpResponseParser;
@@ -250,6 +354,87 @@ void HttpConn::process()
     linger = headerHasToken(conn, "keep-alive");
 
     modfd(epollfd, sockfd, EPOLLOUT);
+}
+
+HttpConn::RequestCheck HttpConn::checkRequest(std::size_t maxHeaderSize,
+                                              std::size_t maxBodySize,
+                                              int& rejectStatus)
+{
+    rejectStatus = 0;
+
+    const std::size_t headerEnd = readBuffer.find("\r\n\r\n");
+    if (headerEnd == std::string::npos)
+    {
+        if (readBuffer.size() > maxHeaderSize)
+        {
+            rejectStatus = static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
+            return RequestCheck::Reject;
+        }
+        return RequestCheck::NeedMore;
+    }
+
+    if (headerEnd + 4 > maxHeaderSize)
+    {
+        rejectStatus = static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
+        return RequestCheck::Reject;
+    }
+
+    bool hasLength = false;
+    std::size_t bodyLength = 0;
+    std::size_t lineStart = 0;
+    while (lineStart < headerEnd)
+    {
+        std::size_t lineEnd = readBuffer.find("\r\n", lineStart);
+        if (lineEnd == std::string::npos || lineEnd > headerEnd)
+        {
+            lineEnd = headerEnd;
+        }
+        const std::string line = readBuffer.substr(lineStart, lineEnd - lineStart);
+        const std::size_t colon = line.find(':');
+        if (colon != std::string::npos && iequalsAscii(trimOws(line.substr(0, colon)), "content-length"))
+        {
+            if (!parseSizeValue(trimOws(line.substr(colon + 1)), bodyLength))
+            {
+                rejectStatus = static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
+                return RequestCheck::Reject;
+            }
+            hasLength = true;
+            break;
+        }
+        lineStart = lineEnd + 2;
+    }
+
+    if (hasLength && bodyLength > maxBodySize)
+    {
+        rejectStatus = static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::PAYLOAD_TOO_LARGE);
+        return RequestCheck::Reject;
+    }
+
+    const std::size_t needed = headerEnd + 4 + (hasLength ? bodyLength : 0);
+    if (readBuffer.size() < needed)
+    {
+        return RequestCheck::NeedMore;
+    }
+    return RequestCheck::Complete;
+}
+
+void HttpConn::rearmRead()
+{
+    modfd(epollfd, sockfd, EPOLLIN);
+}
+
+bool HttpConn::timedOut(long long nowMs, long long idleTimeoutMs, long long requestTimeoutMs) const
+{
+    if (requestActive_ && requestStartMs_ > 0 && requestTimeoutMs > 0 &&
+        nowMs - requestStartMs_ > requestTimeoutMs)
+    {
+        return true;
+    }
+    if (idleTimeoutMs > 0 && nowMs - lastActiveMs_ > idleTimeoutMs)
+    {
+        return true;
+    }
+    return false;
 }
 
 void HttpConn::setWritebuffer(std::string& buffer)

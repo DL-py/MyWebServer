@@ -1,6 +1,7 @@
 #ifndef HTTP_CONN_H
 #define HTTP_CONN_H
 #include <atomic>
+#include <cstddef>
 #include <string>
 
 // Linux Header
@@ -44,9 +45,16 @@ private:
 	sockaddr_in address;
     bool linger;
     std::atomic< bool > writePending_;
+    std::atomic< int > rejectStatus_;
+    long long lastActiveMs_;
+    long long requestStartMs_;
+    bool requestActive_;
 
 public:
-    HttpConn() : writePos_(0), sockfd(-1), linger(false), writePending_(false) {}
+    enum class RequestCheck { Complete, NeedMore, Reject };
+
+    HttpConn() : writePos_(0), sockfd(-1), linger(false), writePending_(false),
+                 rejectStatus_(0), lastActiveMs_(0), requestStartMs_(0), requestActive_(false) {}
     ~HttpConn() {}
 
 public:
@@ -58,6 +66,15 @@ public:
     bool bufferRead();
     bool bufferWrite();
     void process();
+
+    /* Runs in the main thread: decide whether a complete request is buffered. */
+    RequestCheck checkRequest(std::size_t maxHeaderSize, std::size_t maxBodySize, int& rejectStatus);
+    void rearmRead();
+    void setRejectStatus(int status) { rejectStatus_ = status; }
+    void markDispatched() { requestActive_ = false; }
+    bool hasPendingResponse() const { return writePending_.load(); }
+    /* True when idle or total-request deadline has passed. */
+    bool timedOut(long long nowMs, long long idleTimeoutMs, long long requestTimeoutMs) const;
 
     void setWritebuffer(std::string& buffer);
     const std::string& getWriteBuffer();

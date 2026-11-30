@@ -12,6 +12,7 @@ const std::unordered_map<HttpResponseCode::HTTP_RESPONSE_CODE, std::string> Http
     {NO_RESOURCE, "Not Found"},
     {FORBIDDEN_REQUEST,"Forbidden"},
     {METHOD_NOT_ALLOWED, "Method Not Allowed"},
+    {PAYLOAD_TOO_LARGE, "Payload Too Large"},
     {CONFLICT, "Conflict"},
     {INTERNAL_ERROR, "Internal Error"},
     {SERVICE_UNAVAILABLE, "Service Unavailable"},

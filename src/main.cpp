@@ -29,6 +29,37 @@
 
 static volatile sig_atomic_t g_stop = 0;
 
+static long long nowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+/* Release connections that are idle or stuck mid-request. Runs in the main
+   thread only, so it never races a worker. */
+static void sweepConnections(HttpConn* users, long long now,
+                             long long idleTimeoutMs, long long requestTimeoutMs)
+{
+    for (int fd = 0; fd < MAX_FD; ++fd)
+    {
+        if (!users[fd].isOpen())
+        {
+            continue;
+        }
+        /* Never reclaim a connection whose response is still in flight. */
+        if (users[fd].hasPendingResponse())
+        {
+            continue;
+        }
+        if (users[fd].timedOut(now, idleTimeoutMs, requestTimeoutMs))
+        {
+            LogRecord(logger, LogLevel::LOG_INFO,
+                      "close socket: connection timed out.\n");
+            users[fd].closeConn();
+        }
+    }
+}
+
 static void stopHandler( int )
 {
     g_stop = 1;
@@ -237,6 +268,35 @@ int main( int argc, char* argv[] )
     assert( users );
     int user_count = 0;
 
+    /* Request size and connection lifecycle limits (defaults if absent). */
+    std::size_t maxHeaderSize = 16 * 1024;
+    std::size_t maxBodySize = 10 * 1024 * 1024;
+    long long idleTimeoutMs = 15000;
+    long long requestTimeoutMs = 30000;
+    long long sweepIntervalMs = 1000;
+
+    int limitValue = 0;
+    if (globalCFG.getQuantityValue("http.max_header_size", limitValue) && limitValue > 0)
+    {
+        maxHeaderSize = static_cast<std::size_t>(limitValue);
+    }
+    if (globalCFG.getQuantityValue("http.max_body_size", limitValue) && limitValue > 0)
+    {
+        maxBodySize = static_cast<std::size_t>(limitValue);
+    }
+    if (globalCFG.getTimeValue("http.idle_timeout", limitValue) && limitValue > 0)
+    {
+        idleTimeoutMs = static_cast<long long>(limitValue) * 1000;
+    }
+    if (globalCFG.getTimeValue("http.request_timeout", limitValue) && limitValue > 0)
+    {
+        requestTimeoutMs = static_cast<long long>(limitValue) * 1000;
+    }
+    if (globalCFG.getTimeValue("http.sweep_interval", limitValue) && limitValue > 0)
+    {
+        sweepIntervalMs = static_cast<long long>(limitValue) * 1000;
+    }
+
     int listenfd = socket( PF_INET, SOCK_STREAM, 0 );
     assert( listenfd >= 0 );
 
@@ -288,9 +348,12 @@ int main( int argc, char* argv[] )
 
     HttpConn::epollfd = epollfd;
 
+    long long lastSweepMs = nowMs();
+
     while( ! g_stop )
     {
-        int number = epoll_wait(epollfd, events, MAX_EVENT_NUMBER, -1);
+        int number = epoll_wait(epollfd, events, MAX_EVENT_NUMBER,
+                                static_cast<int>(sweepIntervalMs));
         if (number < 0)
         {
             if (errno == EINTR)
@@ -299,6 +362,20 @@ int main( int argc, char* argv[] )
             }
             LogRecord(logger, LogLevel::LOG_EMERG, "epoll failed.\n");
             break;
+        }
+
+        /* Sweep on the epoll timeout and also under steady traffic; otherwise
+           a busy server would never reclaim a silent connection. */
+        const long long now = nowMs();
+        if (number == 0 || now - lastSweepMs >= sweepIntervalMs)
+        {
+            sweepConnections(users, now, idleTimeoutMs, requestTimeoutMs);
+            lastSweepMs = now;
+        }
+
+        if (number == 0)
+        {
+            continue;
         }
 
         for (int i = 0; i < number; i++)
@@ -342,15 +419,31 @@ int main( int argc, char* argv[] )
             }
             else if(events[i].events & EPOLLIN)
             {
-                if (users[sockfd].bufferRead())
+                if (!users[sockfd].bufferRead())
                 {
-                    users[sockfd].markResponsePending();
-                    if (!pool->append(users + sockfd))
-                    {
-                        users[sockfd].closeConn();
-                    }
+                    users[sockfd].closeConn();
+                    continue;
                 }
-                else
+
+                int rejectStatus = 0;
+                const HttpConn::RequestCheck check =
+                    users[sockfd].checkRequest(maxHeaderSize, maxBodySize, rejectStatus);
+
+                if (check == HttpConn::RequestCheck::NeedMore)
+                {
+                    /* Wait for the rest of the request; edge-triggered fd must
+                       be re-armed explicitly. */
+                    users[sockfd].rearmRead();
+                    continue;
+                }
+
+                if (check == HttpConn::RequestCheck::Reject)
+                {
+                    users[sockfd].setRejectStatus(rejectStatus);
+                }
+                users[sockfd].markDispatched();
+                users[sockfd].markResponsePending();
+                if (!pool->append(users + sockfd))
                 {
                     users[sockfd].closeConn();
                 }

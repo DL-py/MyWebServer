@@ -32,20 +32,20 @@
 | `gzip_cache_test` | 压缩、`Accept-Encoding` 协商、缓存键与淘汰 |
 | `http_protocol_test` | `Date`、RFC 850/asctime、Connection token 解析 |
 | `etag_cache_bound_test` | ETag 索引上限与淘汰 |
-| `http_request_parser_test` | 请求行/Header/Body 解析、URL 解码、400 分支 |
+| `http_request_parser_test` | 请求行/Header/Body 解析、URL 解码、三态与 `Content-Length` 校验 |
 | `http_message_test` | 请求/响应数据存取、状态码映射、方法白名单 |
 | `http_response_parser_test` | 状态行、`Content-Length`/`Date`、Connection 与 304 处理 |
 | `config_test` | 数量/时间后缀解析、非法值与溢出 |
 | `cgi_exec_args_test` | CGI argv/envp 构建、移动后指针有效 |
 | `etag_cache_test` | ETag 引号格式、内容变化、缺失文件 |
 
-用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 48 个。
+用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 53 个。
 
 ## 4. L2 集成测试
 
 `test/integration_test.py` 对临时 `doc_root` 启动真实服务实例（随机端口、`db.enabled=false`），按需为不同配置或会终止进程的用例单独起实例。每个实例拥有独立配置与日志文件。
 
-共 29 个用例，按行为分组如下。
+共 33 个用例，按行为分组如下。
 
 ### 4.1 CGI
 
@@ -117,6 +117,12 @@
 | `concurrency-8` | 8 并发全部 200 |
 | `client-abort-rdhup` | 客户端半途关闭后服务仍可用 |
 | `abort-mid-download` | 下载中途断开后服务仍可用 |
+| `fragmented-post` | 头与 body 分两段到达仍正确回显 |
+| `partial-body-timeout` | 声明 body 未到齐，连接在超时内被回收 |
+| `idle-connection-timeout` | 只连不发，连接在空闲超时内被回收 |
+| `oversized-content-length` | `Content-Length` 超上限立即 413 |
+
+请求分段与连接生命周期用例使用独立的短超时配置（`idle_timeout=2s`、`request_timeout=3s`），通过 `isolated=True` 起独立实例，避免影响其他用例。
 
 ### 4.10 退出
 
@@ -144,8 +150,8 @@ ctest --test-dir build --output-on-failure
 分层运行：
 
 ```bash
-ctest --test-dir build -R _test --output-on-failure     # 仅 L1
-ctest --test-dir build -R integration --output-on-failure  # 仅 L2
+ctest --test-dir build -L unit --output-on-failure         # 仅 L1
+ctest --test-dir build -L integration --output-on-failure  # 仅 L2
 ```
 
 首次配置由 CMake 通过 FetchContent 拉取 googletest，需要网络。

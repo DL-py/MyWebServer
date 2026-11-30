@@ -23,6 +23,7 @@ SERVER_SCRIPT = REPO / "shells" / "start-server.sh"
 CONFIG = """conn = {{ ip = "127.0.0.1"; port = {port}; }};
 log = {{ log_file_name = "{log}"; log_level = "LOG_INFO"; max_log_size = "16M"; period_timeout = "20m"; access_log = {access_log}; }};
 asset = {{ doc_root = "{doc_root}"; default_page = "index.html"; gzip = {gzip}; gzip_min_size = "1K"; gzip_cache_size = "32M"; }};
+http = {{ max_header_size = "{max_header}"; max_body_size = "{max_body}"; idle_timeout = "{idle}"; request_timeout = "{request}"; sweep_interval = "{sweep}"; }};
 db = {{ enabled = false; }};
 """
 
@@ -105,6 +106,11 @@ class Server:
                 doc_root=str(site),
                 access_log="true" if self.overrides.get("access_log", True) else "false",
                 gzip="true" if self.overrides.get("gzip", False) else "false",
+                max_header=self.overrides.get("max_header_size", "16K"),
+                max_body=self.overrides.get("max_body_size", "10M"),
+                idle=self.overrides.get("idle_timeout", "15s"),
+                request=self.overrides.get("request_timeout", "30s"),
+                sweep=self.overrides.get("sweep_interval", "1s"),
             ),
             encoding="utf-8",
         )
@@ -219,6 +225,16 @@ def read_response(sock):
             break
         rest += chunk
     return status, head, rest
+
+def closes_within(sock, timeout):
+    """True when the server closes (FIN or RST) within timeout seconds."""
+    sock.settimeout(timeout)
+    try:
+        return sock.recv(1) == b""
+    except ConnectionResetError:
+        return True
+    except socket.timeout:
+        return False
 
 def case_cgi_get(ctx):
     status, headers, body = http_request(ctx.port, "GET", "/echo.cgi?x=1")
@@ -338,6 +354,53 @@ def case_abort_mid_download(ctx):
     time.sleep(0.3)
     status, _, _ = http_request(ctx.port, "GET", "/index.html")
     assert status == 200, "status %s" % status
+
+
+def case_fragmented_post(ctx):
+    """Headers and body arrive in separate TCP segments."""
+    headers = (b"POST /echo.cgi HTTP/1.1\r\n"
+               b"Host: t\r\n"
+               b"Content-Type: text/plain\r\n"
+               b"Content-Length: 5\r\n"
+               b"Connection: close\r\n\r\n")
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    try:
+        sock.sendall(headers)
+        time.sleep(0.15)  # let the server read the headers first
+        sock.sendall(b"hello")
+        status, _, body = read_response(sock)
+        text = body.decode("utf-8", "replace")
+        assert status == 200, "status %s" % status
+        assert "method=POST" in text and "hello" in text, text
+    finally:
+        sock.close()
+
+def case_partial_body_times_out(ctx):
+    """Declared body never arrives; the connection must be reclaimed."""
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    try:
+        sock.sendall(
+            b"POST /echo.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: 100\r\n"
+            b"Connection: close\r\n\r\n0123456789")
+        assert closes_within(sock, 6.0), "partial body was not timed out"
+    finally:
+        sock.close()
+
+def case_idle_connection_times_out(ctx):
+    """A connection that sends nothing must be closed by the idle timeout."""
+    sock = socket.create_connection(("127.0.0.1", ctx.port), timeout=5)
+    try:
+        assert closes_within(sock, 6.0), "idle connection was not timed out"
+    finally:
+        sock.close()
+
+def case_oversized_content_length(ctx):
+    """Content-Length above the configured limit is rejected immediately."""
+    raw = raw_request(
+        ctx.port,
+        b"POST /echo.cgi HTTP/1.1\r\nHost: t\r\nContent-Length: 5000\r\n"
+        b"Connection: close\r\n\r\n")
+    assert status_of(raw) == 413, "status %s" % status_of(raw)
 
 # --- cache / gzip ---------------------------------------------------------
 
@@ -512,6 +575,13 @@ CASES = [
     ("concurrency-8", case_concurrency, None, False),
     ("client-abort-rdhup", case_client_abort_rdhup, None, False),
     ("abort-mid-download", case_abort_mid_download, None, False),
+    ("fragmented-post", case_fragmented_post, None, False),
+    ("partial-body-timeout", case_partial_body_times_out,
+     {"idle_timeout": "2s", "request_timeout": "3s", "sweep_interval": "1s"}, True),
+    ("idle-connection-timeout", case_idle_connection_times_out,
+     {"idle_timeout": "2s", "request_timeout": "3s", "sweep_interval": "1s"}, True),
+    ("oversized-content-length", case_oversized_content_length,
+     {"max_body_size": "1K", "sweep_interval": "1s"}, True),
     ("gzip-negotiation", case_gzip_negotiation, {"gzip": True}, True),
     ("gzip-small-identity", case_gzip_small_identity, {"gzip": True}, True),
     ("gzip-etag-differs", case_gzip_etag_differs, {"gzip": True}, True),

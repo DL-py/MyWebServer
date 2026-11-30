@@ -5,8 +5,10 @@
 ## 2026-11-30
 
 - 测试框架：googletest + CTest，CMake FetchContent 拉取 googletest 1.12.1，测试统一置于 `test/`
-- 单元测试：从零搭建 googletest 用例，当前 48 个，覆盖请求/响应解析、消息类、配置解析、CGI 参数、ETag 生成
-- 集成测试：新增 `test/integration_test.py`（29 用例），覆盖 CGI、POST、状态码、路径穿越、gzip/ETag、日志、退出、并发与客户端中断
+- 单元测试：从零搭建 googletest 用例，当前 53 个，覆盖请求/响应解析、消息类、配置解析、CGI 参数、ETag 生成
+- 集成测试：新增 `test/integration_test.py`（33 用例），覆盖 CGI、POST、状态码、路径穿越、gzip/ETag、日志、退出、并发、客户端中断与连接超时
+- 请求分段：解析器改为 `Ok` / `NeedMore` / `Error` 三态，主循环按请求完整性门控，头与 body 分段到达不再误判 400
+- 连接加固：新增 `http` 配置组（头/体上限、空闲与请求超时、清扫周期），超时回收空闲与停滞连接，超限请求返回 413
 - 文档：`docs/VERIFICATION.md` 重构为测试设计说明书，判定逻辑以 `test/` 代码为准
 
 ## 2026-11-28

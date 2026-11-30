@@ -1,22 +1,64 @@
 #include "http_request_parser.h"
 
+#include <limits>
+#include <utility>
 
-HttpRequestParser::HttpRequestParser(std::string parserBuffer):parserState_(PARSER_STATE_REQUESTLINE), parserBuffer_(parserBuffer), parserPos_(0)
+namespace
 {
+bool parseContentLengthValue(const std::string& text, std::size_t& value)
+{
+    if (text.empty())
+    {
+        return false;
+    }
 
+    std::size_t parsed = 0;
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+        const unsigned int digit = static_cast<unsigned int>(c - '0');
+        if (parsed > (std::numeric_limits<std::size_t>::max() - digit) / 10)
+        {
+            return false;
+        }
+        parsed = parsed * 10 + digit;
+    }
+
+    value = parsed;
+    return true;
+}
+}  // namespace
+
+HttpRequestParser::HttpRequestParser(std::string parserBuffer, std::size_t maxBodySize)
+    : parserState_(PARSER_STATE_REQUESTLINE),
+      parserBuffer_(std::move(parserBuffer)),
+      parserPos_(0),
+      parserLine_(),
+      contentLength_(0),
+      maxBodySize_(maxBodySize)
+{
 }
 
-bool HttpRequestParser::httpRequestParser(HttpRequest& req, HttpResponse& resp)
+HttpRequestParser::ParseResult HttpRequestParser::parse(HttpRequest& req, HttpResponse& resp)
 {
-    while(getOneLine(req, resp))
+    while (true)
     {
-        switch(parserState_)
+        if (!getOneLine(req, resp))
+        {
+            return ParseResult::NeedMore;
+        }
+
+        switch (parserState_)
         {
             case PARSER_STATE_REQUESTLINE:
             {
                 if (!parseRequestLine(req, resp))
                 {
-                    return false;
+                    return ParseResult::Error;
                 }
                 parserState_ = PARSER_STATE_HEADER;
             }
@@ -25,22 +67,34 @@ bool HttpRequestParser::httpRequestParser(HttpRequest& req, HttpResponse& resp)
             {
                 if (parserLine_.empty())  /*HTTP request header ends*/
                 {
-                    std::string contentLengthString = req.getHeader("Content-Length");
-                    
+                    const std::string contentLengthString = req.getHeader("Content-Length");
+
                     if (contentLengthString.empty() || contentLengthString == "0")
                     {
-                        return true;  // 无 body 或 Content-Length: 0，body 保持空串
+                        return ParseResult::Ok;  // 无 body 或 Content-Length: 0，body 保持空串
                     }
-                    else
+
+                    if (!parseContentLengthValue(contentLengthString, contentLength_))
                     {
-                        parserState_ = PARSER_STATE_CONTENT;
+                        resp.setStatusCodeAndMessage(
+                            static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST));
+                        return ParseResult::Error;
                     }
+
+                    if (contentLength_ > maxBodySize_)
+                    {
+                        resp.setStatusCodeAndMessage(
+                            static_cast<int>(HttpResponseCode::HTTP_RESPONSE_CODE::PAYLOAD_TOO_LARGE));
+                        return ParseResult::Error;
+                    }
+
+                    parserState_ = PARSER_STATE_CONTENT;
                 }
                 else
                 {
                     if (!parseHeaders(req, resp))
                     {
-                        return false;
+                        return ParseResult::Error;
                     }
                 }
             }
@@ -49,69 +103,52 @@ bool HttpRequestParser::httpRequestParser(HttpRequest& req, HttpResponse& resp)
             {
                 if (!parseContent(req, resp))
                 {
-                    return false;
+                    return ParseResult::Error;
                 }
-                return true;  // body 已按 Content-Length 读完，不要再进 getOneLine
+                return ParseResult::Ok;  // body 已按 Content-Length 读完
             }
             break;
             default:
             {
                 assert(0);
-            }   
+            }
         }
     }
+}
 
-    return true;
+bool HttpRequestParser::httpRequestParser(HttpRequest& req, HttpResponse& resp)
+{
+    return parse(req, resp) == ParseResult::Ok;
 }
 
 bool HttpRequestParser::getOneLine(HttpRequest& req, HttpResponse& resp)
 {
+    (void)req;
+    (void)resp;
+
     switch (parserState_)
     {
         case PARSER_STATE_REQUESTLINE:
         case PARSER_STATE_HEADER:
         {
-            std::size_t foundPos = parserBuffer_.find("\r\n", parserPos_);
-            /**
-             *     POST / HTTP/1.1\r\nHost:www.baidu.com\r\n
-             *     ^              ^
-             *     |              |
-             * parserPos_      foundPos  
-            */
-            if (foundPos != std::string::npos)
+            const std::size_t foundPos = parserBuffer_.find("\r\n", parserPos_);
+            if (foundPos == std::string::npos)
             {
-                std::size_t length = foundPos - parserPos_;
-                parserLine_ = parserBuffer_.substr(parserPos_, length);
-                parserPos_ = foundPos + 2;  // skip \r\n
-                return true;
+                return false;  // NeedMore: line not complete yet
             }
-            else
-            {
-                resp.setStatusCodeAndMessage((int)HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
-                return false;
-            }
+            parserLine_ = parserBuffer_.substr(parserPos_, foundPos - parserPos_);
+            parserPos_ = foundPos + 2;  // skip \r\n
+            return true;
         }
         case PARSER_STATE_CONTENT:
         {
-            if (parserPos_ >= parserBuffer_.size())
+            const std::size_t available = parserBuffer_.size() - parserPos_;
+            if (available < contentLength_)
             {
-                resp.setStatusCodeAndMessage((int)HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
-                return false;
+                return false;  // NeedMore: body not complete yet
             }
-
-            std::size_t realContentLength = parserBuffer_.size() - parserPos_;
-            std::string theoryContentLengthString = req.getHeader("Content-Length");
-            std::size_t theoryContentLength = atoi(theoryContentLengthString.c_str());
-
-            if (realContentLength != theoryContentLength)
-            {
-                resp.setStatusCodeAndMessage((int)HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
-                return false;                
-            }
-
-            parserLine_ = parserBuffer_.substr(parserPos_, theoryContentLength);
-            parserPos_ = parserPos_ + theoryContentLength;
-
+            parserLine_ = parserBuffer_.substr(parserPos_, contentLength_);
+            parserPos_ += contentLength_;
             return true;
         }
         default:
@@ -119,6 +156,7 @@ bool HttpRequestParser::getOneLine(HttpRequest& req, HttpResponse& resp)
             assert(0);
         }
     }
+    return false;
 }
 
 bool HttpRequestParser::parseRequestLine(HttpRequest& req, HttpResponse& resp)

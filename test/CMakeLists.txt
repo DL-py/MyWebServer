@@ -9,7 +9,7 @@ function(myweb_add_gtest name)
     ${PROJECT_SOURCE_DIR}/src
     ${PROJECT_SOURCE_DIR}/src/http_utils)
   set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/test)
-  gtest_discover_tests(${name})
+  gtest_discover_tests(${name} PROPERTIES LABELS "unit")
 endfunction()
 
 myweb_add_gtest(gzip_cache_test ${PROJECT_SOURCE_DIR}/src/http_utils/gzip.cpp)
@@ -48,4 +48,4 @@ add_test(
   NAME integration.cgi_http_events
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/integration_test.py
 )
-set_tests_properties(integration.cgi_http_events PROPERTIES TIMEOUT 120)
+set_tests_properties(integration.cgi_http_events PROPERTIES TIMEOUT 120 LABELS "integration")

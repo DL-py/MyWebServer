@@ -22,6 +22,7 @@ public:
         FORBIDDEN_REQUEST = 403,
         NO_RESOURCE = 404,
         METHOD_NOT_ALLOWED = 405,
+        PAYLOAD_TOO_LARGE = 413,
         CONFLICT = 409,
         INTERNAL_ERROR = 500,
         SERVICE_UNAVAILABLE = 503,

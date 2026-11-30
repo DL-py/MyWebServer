@@ -85,6 +85,7 @@ kill -TERM "$(pgrep -x leader | head -1)"
 | `conn` | `ip`、`port` | 监听地址与端口，默认 `0.0.0.0:6380` |
 | `log` | `log_file_name`、`log_level`、`access_log` | 日志路径、级别、逐请求 ACCESS 开关 |
 | `asset` | `doc_root`、`default_page`、`gzip`、`gzip_min_size`、`gzip_cache_size` | 站点根目录与压缩策略 |
+| `http` | `max_header_size`、`max_body_size`、`idle_timeout`、`request_timeout`、`sweep_interval` | 请求大小上限与连接超时；缺失时取默认值 |
 | `db` | `enabled`、`host`、`port`、`user`、`password`、`name`、`pool_size` | MySQL 连接；关闭时 `/api/auth/*` 返回 503 |
 
 说明：

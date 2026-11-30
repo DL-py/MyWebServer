@@ -62,8 +62,11 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
 +-----------------------------------------------------------------+
 | main(): epoll_wait -> dispatch                                  |
 |   listenfd readable  -> accept -> initConn                      |
-|   connfd EPOLLIN     -> bufferRead -> pool->append              |
+|   connfd EPOLLIN     -> bufferRead -> checkRequest              |
+|     NeedMore         -> rearm EPOLLIN, keep buffering           |
+|     Complete/Reject  -> pool->append                            |
 |   connfd EPOLLOUT    -> bufferWrite -> resetConn                |
+|   epoll timeout      -> sweep timed-out connections             |
 +--------------------------------+--------------------------------+
                                  | pool->append(conn)
                                  v
@@ -110,9 +113,16 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
                                v
 +-------------------------------------------------------------+
 | HttpConn::bufferRead                                        |
-| read until EAGAIN; one full request                         |
+| read until EAGAIN; buffer may hold a partial request        |
 +------------------------------+------------------------------+
-                               | pool->append(conn)
+                               | checkRequest
+                               v
++-------------------------------------------------------------+
+| Complete -> pool->append(conn)                              |
+| NeedMore -> rearm EPOLLIN, wait for remaining bytes         |
+| Reject   -> dispatch, answer 4xx without routing            |
++------------------------------+------------------------------+
+                               | dispatch
                                v
 +-------------------------------------------------------------+
 | worker thread: conn->process()                              |
@@ -126,10 +136,11 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
 | send() chunks until complete                                |
 +------------------------------+------------------------------+
                                |
-                               +-- keep-alive: resetConn
-                               |   register EPOLLIN | EPOLLET | ONESHOT | RDHUP
-                               |
-                               +-- otherwise: closeConn, close(fd)
+                               +-- keep-alive
+                               |     resetConn, EPOLLIN
+                               |     (ET + ONESHOT + RDHUP)
+                               +-- otherwise
+                                     closeConn, close(fd)
 ```
 
 `listenfd` 为边沿触发，每次事件循环内 `accept()` 直到 `EAGAIN`；监听 backlog 使用 `SOMAXCONN`，避免突发连接滞留在队列。
@@ -139,10 +150,11 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
 ```
 +-----------------------------------------------------------------+
 | Leader thread (main loop)                                       |
-|   epoll_wait -> dispatch                                        |
+|   epoll_wait (sweep interval) -> dispatch                       |
 |   listenfd  -> accept -> initConn                               |
-|   EPOLLIN   -> bufferRead -> pool->append                       |
+|   EPOLLIN   -> bufferRead -> checkRequest -> pool->append       |
 |   EPOLLOUT  -> bufferWrite -> resetConn                         |
+|   timeout   -> close idle or stalled connections                |
 +--------------------------------+--------------------------------+
                                  | pool->append(conn)
                                  v
@@ -172,10 +184,13 @@ MyWebServer 是一个基于 C++11 的轻量级 HTTP 服务器，以 Epoll 边沿
 
 - `EPOLLONESHOT`：同一连接任意时刻只被一个 worker 处理，避免并发竞态。
 - 边沿触发（ET）：只在内核缓冲区状态变化时通知，减少重复事件与惊群。
+- 解析三态：`Ok` / `NeedMore` / `Error`；只有 `Ok` 进入路由，拒绝与错误状态不被 handler 覆盖。
 
 **资源边界**
 
-- 请求缓冲区 10MB：超限拒绝，防止内存耗尽；`std::string` 动态伸缩。
+- 请求完整性门控：`checkRequest` 先判 `\r\n\r\n` 是否出现、`Content-Length` 是否已到齐；未收齐只重新 arm `EPOLLIN`，不派发任务。
+- 头部与请求体上限：`http.max_header_size`（默认 16K）、`http.max_body_size`（默认 10M）；超限直接 4xx，不进入等待。
+- 连接生命周期：`http.idle_timeout`（默认 15s）与 `http.request_timeout`（默认 30s）由 `epoll_wait` 超时触发的周期清扫回收，防 slowloris 占用 fd。
 - 响应分段写入：8KB 分块、单响应 64MB 上限，避免一次性发送阻塞 socket。
 - gzip 有界缓存：32MB 预算按 FIFO 淘汰；压缩不划算的实体记负缓存，避免重复 deflate。
 
@@ -273,12 +288,21 @@ class HttpResponse {
 | `parserBuffer_` | string | 待解析的缓冲区引用 |
 | `parserPos_` | size_t | 当前解析位置 |
 | `parserLine_` | string | 当前解析的行 |
+| `contentLength_` | size_t | 已校验的请求体长度 |
+| `maxBodySize_` | size_t | 请求体上限，越界返回 413 |
+
+**解析结果：**
+| 结果 | 含义 | 处理 |
+|------|------|------|
+| `Ok` | 请求完整 | 进入路由 |
+| `NeedMore` | 行或 body 未收齐 | 重新 arm `EPOLLIN`，不置错误码 |
+| `Error` | 语法错误或长度非法/超限 | 返回 4xx，不路由 |
 
 **解析流程：**
 1. `parseRequestLine()` — 解析 `METHOD URL VERSION`
 2. `parseHeaders()` — 逐行解析 Header: Value
-3. `parseContent()` — 根据 Content-Length 读取请求体
-4. `getOneLine()` — 辅助方法，按 `\r\n` 分行
+3. `parseContent()` — 按 `Content-Length` 取请求体，尾部多余字节忽略
+4. `getOneLine()` — 按 `\r\n` 分行；未找到分隔符返回 `NeedMore`
 5. `urlDecode()` — URL 解码
 
 #### 3.1.6 HttpResponseParser — 响应构建器
@@ -323,23 +347,36 @@ class HttpConn {
     int sockfd;                // 客户端 socket
     sockaddr_in address;       // 客户端地址
     bool linger;               // 是否长连接
+    int rejectStatus_;         // 完整性检查给出的拒绝状态码
+    long long lastActiveMs_;   // 最后一次读写活动
+    long long requestStartMs_; // 当前请求首字节时间
+    bool requestActive_;       // 是否已有半个请求在缓冲
 };
 ```
 
 **缓冲区限制：**
 | 常量 | 值 | 说明 |
 |------|-----|------|
-| `HTTP_REQUEST_SIZE` | 10 MB | 请求上限，超限拒绝访问 |
 | `READ_BUFFER_SIZE` | 2 KB | 单次 recv 尺寸 |
-| `HTTP_RESPONSE_SIZE` | 64 MB | 响应上限 |
 | `WRITE_BUFFER_SIZE` | 8 KB | 单次 send 尺寸 |
+| `HTTP_RESPONSE_SIZE` | 64 MB | 响应上限 |
+| `max_header_size` | 16 KB（可配） | 请求头总大小上限 |
+| `max_body_size` | 10 MB（可配） | `Content-Length` 上限 |
 
 **核心方法流程：**
 
 ```
+main thread: bufferRead() -> checkRequest()
+    NeedMore -> rearmRead(), no dispatch
+    Complete -> markResponsePending(), pool->append()
+    Reject   -> setRejectStatus(), pool->append()
+
 process() {
-    1. HttpRequestParser 解析 readBuffer → HttpRequest + HttpResponse
-    2. Router::route() 获取 handler
+    1. rejectStatus_ != 0: 直接生成 4xx，不路由
+    2. HttpRequestParser::parse() -> Ok / NeedMore / Error
+       NeedMore -> rearmRead() 并返回（防御分支）
+       Error    -> 不路由，序列化解析器给出的 4xx
+       Ok       -> Router::route() 获取 handler
     3. handler->handler_pre()  权限/资源检查
     4. handler->handler()      业务逻辑
     5. handler->handler_post() 后处理
@@ -349,6 +386,8 @@ process() {
 ```
 
 **长连接处理：** 在 `bufferWrite()` 完成后，若响应头 `Connection` 含 `keep-alive` token，则调用 `resetConn()` 重置缓冲区并重新注册 `EPOLLIN`。
+
+**连接回收：** `main` 以 `http.sweep_interval` 作为 `epoll_wait` 超时；超时后遍历连接池，`request_active` 超过 `request_timeout` 或距 `last_active` 超过 `idle_timeout` 即关闭，覆盖只连不发与 body 停滞两类场景。
 
 **访问日志：** 每个请求在响应构建完成后写一行 `ACCESS <方法> <URL> <状态码> <响应体字节> <耗时>ms`，URL 截断到 512 字节并剔除控制字符；由 `log.access_log` 开关控制。日志在持有互斥锁时写入并立即 `fflush`。
 
