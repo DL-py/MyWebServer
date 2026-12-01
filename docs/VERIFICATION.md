@@ -45,7 +45,7 @@
 
 `test/integration_test.py` 对临时 `doc_root` 启动真实服务实例（随机端口、`db.enabled=false`），按需为不同配置或会终止进程的用例单独起实例。每个实例拥有独立配置与日志文件。
 
-共 39 个用例，按行为分组如下。
+共 43 个用例，按行为分组如下。
 
 ### 4.1 CGI
 
@@ -107,8 +107,12 @@
 
 | 用例 | 期望摘要 |
 |------|----------|
-| `access-log` | 请求产生 `ACCESS` 行 |
+| `access-log` | 请求产生 `ACCESS` 行（INFO 批量 flush，下一次写入或退出时落盘） |
 | `access-log-disabled` | 关闭后不产生 `ACCESS` 行 |
+| `log-append-on-restart` | 同路径重启后历史保留，且出现至少两次 `server start` 分隔行 |
+| `log-rotation-size` | `max_log_size=1K` 下产生 `.1` 与 `.2` 备份，主文件出现 `log rotated` 且大小受控 |
+| `log-rotation-period` | `period_timeout=1s` 到期后触发轮转，`.1` 与 `log rotated (period)` 出现 |
+| `log-rotation-failure` | 只读目录下 rename 失败仅告警一次，日志继续写入，不因失败反复轮转 |
 
 ### 4.9 并发与异常
 

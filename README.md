@@ -83,14 +83,16 @@ kill -TERM "$(pgrep -x leader | head -1)"
 | 段 | 关键项 | 说明 |
 |----|--------|------|
 | `conn` | `ip`、`port` | 监听地址与端口，默认 `0.0.0.0:6380` |
-| `log` | `log_file_name`、`log_level`、`access_log` | 日志路径、级别、逐请求 ACCESS 开关 |
+| `log` | `log_file_name`、`log_level`、`max_log_size`、`period_timeout`、`access_log` | 日志路径、级别、轮转阈值、轮转周期、逐请求 ACCESS 开关 |
 | `asset` | `doc_root`、`default_page`、`gzip`、`gzip_min_size`、`gzip_cache_size` | 站点根目录与压缩策略 |
 | `http` | `max_header_size`、`max_body_size`、`idle_timeout`、`request_timeout`、`sweep_interval` | 请求大小上限与连接超时；缺失时取默认值 |
 | `db` | `enabled`、`host`、`port`、`user`、`password`、`name`、`pool_size` | MySQL 连接；关闭时 `/api/auth/*` 返回 503 |
 
 说明：
 
-- `max_log_size` / `period_timeout` 目前仅解析，尚未参与日志轮转
+- 日志以追加模式打开，重启不丢历史，并写入 `===== server start =====` 分隔行
+- `log.max_log_size` / `log.period_timeout` 控制轮转：超阈值或超周期时滚动为 `.1`～`.3`，保留 3 份备份
+- `LOG_WARNING` 及以上立即落盘，其余按 1 秒窗口批量 flush；退出时强制 flush
 - ACCESS 行格式：`ACCESS <方法> <URL> <状态码> <响应体字节> <耗时>ms`
 
 ## 数据库

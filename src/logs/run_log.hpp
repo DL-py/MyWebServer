@@ -34,15 +34,19 @@ private:
     FILE* logFD_;
     std::string filePath_;
     LogLevel logLevel_;
-    pthread_mutex_t mutex_;
+    pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
 
-    uint64_t  maxLogSize_;
-    time_t lastTruncTime_;
+    uint64_t maxLogSize_;
+    uint64_t currentLogSize_;
+    time_t lastRotateTime_;
+    time_t lastFlushTime_;
     time_t periodTimeOut_;
+    bool rotationBlocked_;
     bool accessLog_;
 public:
     bool initLogger();
     void printLogger();
+    void flush();
     bool accessLogEnabled() const { return accessLog_; }
     bool logRecord_(const LogLevel& level, const char* file, const char* func, int line, const char* format, ...);
 
@@ -51,6 +55,10 @@ private:
     const std::string converLogLevelToString(const LogLevel& logLevel);
 
     const char* getFileName(const char* filePath);
+    bool rotateLog(const char* reason);
+    void flushByLevel(const LogLevel& level, time_t now);
+    bool writeLine(const char* text);
+    bool ensureLogOpen();
 };
 
 #define LogRecord(logger, level, format, ...) (logger).logRecord_((level), __FILE__, __func__, __LINE__, (format), ##__VA_ARGS__)

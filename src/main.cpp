@@ -532,6 +532,7 @@ int main( int argc, char* argv[] )
     }
     LogRecord(logger, LogLevel::LOG_INFO, "server stopped, remaining connections: %d\n",
               HttpConn::userCount);
+    logger.flush();
     close(epollfd);
     delete [] users;
     delete pool;

@@ -399,7 +399,7 @@ process() {
 
 **连接回收：** `main` 以 `http.sweep_interval` 作为 `epoll_wait` 超时；超时后遍历连接池，`request_active` 超过 `request_timeout` 或距 `last_active` 超过 `idle_timeout` 即关闭，覆盖只连不发与 body 停滞两类场景。
 
-**访问日志：** 每个请求在响应构建完成后写一行 `ACCESS <方法> <URL> <状态码> <响应体字节> <耗时>ms`，URL 截断到 512 字节并剔除控制字符；由 `log.access_log` 开关控制。日志在持有互斥锁时写入并立即 `fflush`。
+**访问日志：** 每个请求在响应构建完成后写一行 `ACCESS <方法> <URL> <状态码> <响应体字节> <耗时>ms`，URL 截断到 512 字节并剔除控制字符；由 `log.access_log` 开关控制。日志在持有互斥锁时写入，`LOG_WARNING` 及以上立即 `fflush`，其余按 1 秒窗口批量落盘。
 
 **优雅退出：** `main` 捕获 `SIGTERM` / `SIGINT`，主循环以 `sig_atomic_t` 标志退出；先关闭监听 fd，再保持事件循环最多 5 秒排空在途响应（空闲 keep-alive 约 300ms 提前退出），随后 join worker 线程、关闭剩余连接，最后记录 `server stopped` 并释放资源。
 
@@ -661,8 +661,11 @@ enum class LogLevel {
 **特性：**
 - 基于日志级别过滤
 - 自动记录文件名、函数名、行号
-- 日志以写模式打开（重启即截断）；`log.max_log_size` / `log.period_timeout` 目前仅解析，尚未参与轮转
-- 每行在持有互斥锁时写入并 `fflush`，进程退出前不会丢日志
+- 以追加模式打开，重启不丢历史；启动时写入 `===== server start =====` 分隔行
+- 按 `log.max_log_size`（字节阈值）或 `log.period_timeout`（周期）触发轮转：`rtmsg.log` 滚动为 `.1`，旧 `.1`～`.3` 依次后移，保留 3 份备份
+- 轮转失败只告警并继续写当前文件，失败状态持续到下一个周期再重试；重开失败时在下一次写入时惰性重开
+- 分级 flush：`LOG_WARNING` 及以上立即落盘，其余距上次 flush 超过 1 秒才落盘；轮转、显式 `flush()` 与析构强制落盘。异常崩溃最多丢失约 1 秒的普通级别日志
+- `log.max_log_size` / `log.period_timeout` 缺失或非法时使用默认值（16MB / 20min），不拒绝启动
 - `log.access_log`（默认 `true`）控制逐请求 `ACCESS` 行
 - 通过宏 `LogRecord(logger, level, format, ...)` 简化调用
 

@@ -1,12 +1,26 @@
 #include "run_log.hpp"
+
+#include <sys/stat.h>
+
 extern MyConfig globalCFG;
+
+namespace
+{
+const time_t FLUSH_INTERVAL_SECONDS = 1;
+const int LOG_BACKUP_COUNT = 3;
+}
+
 Logger::Logger()
 {
     logFD_ = nullptr;
     filePath_ = "./log/rtmsg.log";
     logLevel_ = LogLevel::LOG_INFO;
-    maxLogSize_ = 64 * 1024 * 1024; /* 64MB. */
-    periodTimeOut_ = 10 * 60;  /* 10 minutes. */
+    maxLogSize_ = 16 * 1024 * 1024; /* 16MB. */
+    currentLogSize_ = 0;
+    lastRotateTime_ = 0;
+    lastFlushTime_ = 0;
+    periodTimeOut_ = 20 * 60;  /* 20 minutes. */
+    rotationBlocked_ = false;
     accessLog_ = true;
 }
 
@@ -14,10 +28,10 @@ Logger::~Logger()
 {
     if (logFD_)
     {
+        fflush(logFD_);
         fclose(logFD_);
+        logFD_ = nullptr;
     }
-
-    pthread_mutex_destroy(&mutex_);
 }
 
 bool Logger::initLogger()
@@ -30,11 +44,18 @@ bool Logger::initLogger()
             filePath_ = (const char*)cfg.lookup("log.log_file_name");
         }
         
-        if ((logFD_ = fopen(filePath_.c_str(), "w")) == nullptr)
+        if ((logFD_ = fopen(filePath_.c_str(), "a")) == nullptr)
         {
             std::cerr<<"open log file "<<filePath_<<" error: "<<strerror(errno)<<std::endl;
             return false;
         }
+
+        struct stat st;
+        currentLogSize_ = (stat(filePath_.c_str(), &st) == 0 && st.st_size > 0)
+                              ? static_cast<uint64_t>(st.st_size)
+                              : 0;
+        lastRotateTime_ = time(nullptr);
+        lastFlushTime_ = lastRotateTime_;
 
         if (cfg.exists("log.log_level"))
         {
@@ -69,20 +90,39 @@ bool Logger::initLogger()
         return false;
     }
 
-    if (!globalCFG.getQuantityValue("log.max_log_size", (int&)maxLogSize_))
+    int parsed = 0;
+    if (cfg.exists("log.max_log_size"))
     {
-        std::cerr<< "invalid configuration type: "<< "log.max_log_size" << std::endl;
-        return false;        
+        if (globalCFG.getQuantityValue("log.max_log_size", parsed) && parsed > 0)
+        {
+            maxLogSize_ = static_cast<uint64_t>(parsed);
+        }
+        else
+        {
+            std::cerr << "invalid log.max_log_size, using default " << maxLogSize_ << std::endl;
+        }
     }
 
-    if (!globalCFG.getTimeValue("log.period_timeout", (int&)periodTimeOut_))
+    if (cfg.exists("log.period_timeout"))
     {
-        std::cerr<< "invalid configuration type: "<< "log.period_timeout" << std::endl;
-        return false;    
+        if (globalCFG.getTimeValue("log.period_timeout", parsed) && parsed > 0)
+        {
+            periodTimeOut_ = static_cast<time_t>(parsed);
+        }
+        else
+        {
+            std::cerr << "invalid log.period_timeout, using default " << periodTimeOut_ << std::endl;
+        }
     }
 
-    pthread_mutex_init(&mutex_, NULL);
-    lastTruncTime_ = time(nullptr);
+    char banner[128];
+    int len = snprintf(banner, sizeof(banner), "===== server start =====\n");
+    pthread_mutex_lock(&mutex_);
+    if (len > 0)
+    {
+        writeLine(banner);
+    }
+    pthread_mutex_unlock(&mutex_);
 
     return true;
 }
@@ -134,19 +174,201 @@ bool Logger::logRecord_(const LogLevel& level, const char* file, const char* fun
     va_start(args, format);
 
     pthread_mutex_lock(&mutex_);
+    if (logFD_ == nullptr)
+    {
+        ensureLogOpen();
+        if (logFD_ == nullptr)
+        {
+            pthread_mutex_unlock(&mutex_);
+            va_end(args);
+            return false;
+        }
+    }
+
+    const time_t now = time(nullptr);
+    const bool sizeDue = !rotationBlocked_ && currentLogSize_ >= maxLogSize_;
+    const bool periodDue = periodTimeOut_ > 0 && lastRotateTime_ > 0 &&
+                           (now - lastRotateTime_) >= periodTimeOut_;
+    if (sizeDue || periodDue)
+    {
+        rotateLog(sizeDue ? "size" : "period");
+        if (logFD_ == nullptr)
+        {
+            pthread_mutex_unlock(&mutex_);
+            va_end(args);
+            return false;
+        }
+    }
+
     char curTime[LOG_DATE_SIZE];
     int len = logmsg_localtime(curTime, LOG_DATE_SIZE);
+    (void)len;
 
     char threadName[maxThreadNameSize];
+    threadName[0] = '\0';
     pthread_t tid = pthread_self();
-    pthread_getname_np(tid, threadName, maxThreadNameSize);
+    if (pthread_getname_np(tid, threadName, maxThreadNameSize) != 0 || threadName[0] == '\0')
+    {
+        snprintf(threadName, maxThreadNameSize, "-");
+    }
 
-    fprintf(logFD_, "[%s] [%s] [%s|%lu] [%s:%d|%s] ", curTime, converLogLevelToString(level).c_str(), threadName, tid, getFileName(file), line, func);
-    vfprintf(logFD_, format, args);
-    fflush(logFD_);
+    const int wrote = fprintf(logFD_, "[%s] [%s] [%s|%lu] [%s:%d|%s] ", curTime, converLogLevelToString(level).c_str(), threadName, tid, getFileName(file), line, func);
+    if (wrote > 0)
+    {
+        currentLogSize_ += static_cast<uint64_t>(wrote);
+    }
+
+    const int body = vfprintf(logFD_, format, args);
+    if (body > 0)
+    {
+        currentLogSize_ += static_cast<uint64_t>(body);
+    }
+
+    flushByLevel(level, time(nullptr));
     pthread_mutex_unlock(&mutex_);
 
     va_end(args);
+    return true;
+}
+
+void Logger::flush()
+{
+    pthread_mutex_lock(&mutex_);
+    if (logFD_ != nullptr)
+    {
+        fflush(logFD_);
+        lastFlushTime_ = time(nullptr);
+    }
+    pthread_mutex_unlock(&mutex_);
+}
+
+bool Logger::writeLine(const char* text)
+{
+    if (logFD_ == nullptr)
+    {
+        return false;
+    }
+    const int wrote = fprintf(logFD_, "%s", text);
+    if (wrote <= 0)
+    {
+        return false;
+    }
+    currentLogSize_ += static_cast<uint64_t>(wrote);
+    return true;
+}
+
+void Logger::flushByLevel(const LogLevel& level, time_t now)
+{
+    if (logFD_ == nullptr)
+    {
+        return;
+    }
+    if (static_cast<int>(level) <= static_cast<int>(LogLevel::LOG_WARNING))
+    {
+        fflush(logFD_);
+        lastFlushTime_ = now;
+        return;
+    }
+    if (lastFlushTime_ > 0 && (now - lastFlushTime_) < FLUSH_INTERVAL_SECONDS)
+    {
+        return;
+    }
+    fflush(logFD_);
+    lastFlushTime_ = now;
+}
+
+bool Logger::rotateLog(const char* reason)
+{
+    if (logFD_ != nullptr)
+    {
+        fflush(logFD_);
+        fclose(logFD_);
+        logFD_ = nullptr;
+    }
+
+    /* Shift .1 -> .2 -> .3 so the newest backup stays at .1. */
+    for (int index = LOG_BACKUP_COUNT - 1; index >= 1; --index)
+    {
+        const std::string from = filePath_ + "." + std::to_string(index);
+        const std::string to = filePath_ + "." + std::to_string(index + 1);
+        if (rename(from.c_str(), to.c_str()) != 0 && errno != ENOENT)
+        {
+            std::cerr << "rotate log " << from << " to " << to << " failed: "
+                      << strerror(errno) << std::endl;
+        }
+    }
+
+    bool rotated = true;
+    const std::string backup = filePath_ + ".1";
+    if (rename(filePath_.c_str(), backup.c_str()) != 0)
+    {
+        if (errno != ENOENT)
+        {
+            std::cerr << "rotate log " << filePath_ << " failed: " << strerror(errno)
+                      << ", keep appending to current file" << std::endl;
+            rotated = false;
+        }
+    }
+
+    /* Reopen even when the rename failed, so logging continues on the current
+       file. A failed rotation is not retried until the period window elapses;
+       otherwise every write would fclose, rename and reopen again. */
+    logFD_ = fopen(filePath_.c_str(), "a");
+    if (logFD_ == nullptr)
+    {
+        std::cerr << "reopen log file " << filePath_ << " error: " << strerror(errno) << std::endl;
+        currentLogSize_ = 0;
+        rotationBlocked_ = true;
+        lastRotateTime_ = time(nullptr);
+        lastFlushTime_ = lastRotateTime_;
+        return false;
+    }
+
+    struct stat st;
+    currentLogSize_ = (stat(filePath_.c_str(), &st) == 0 && st.st_size > 0)
+                          ? static_cast<uint64_t>(st.st_size)
+                          : 0;
+    lastRotateTime_ = time(nullptr);
+    lastFlushTime_ = lastRotateTime_;
+    rotationBlocked_ = !rotated;
+
+    if (rotated)
+    {
+        char banner[128];
+        const int len = snprintf(banner, sizeof(banner), "===== log rotated (%s) =====\n", reason);
+        if (len > 0)
+        {
+            writeLine(banner);
+        }
+    }
+    return rotated;
+}
+
+bool Logger::ensureLogOpen()
+{
+    if (logFD_ != nullptr)
+    {
+        return true;
+    }
+
+    logFD_ = fopen(filePath_.c_str(), "a");
+    if (logFD_ == nullptr)
+    {
+        return false;
+    }
+
+    struct stat st;
+    currentLogSize_ = (stat(filePath_.c_str(), &st) == 0 && st.st_size > 0)
+                          ? static_cast<uint64_t>(st.st_size)
+                          : 0;
+    if (lastRotateTime_ == 0)
+    {
+        lastRotateTime_ = time(nullptr);
+    }
+    if (lastFlushTime_ == 0)
+    {
+        lastFlushTime_ = lastRotateTime_;
+    }
     return true;
 }
 

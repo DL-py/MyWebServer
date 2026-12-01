@@ -7,6 +7,7 @@ This file is the single source of truth for integration expectations.
 docs/VERIFICATION.md documents the design only and must not duplicate logic.
 """
 import http.client
+import os
 import pathlib
 import shutil
 import socket
@@ -21,7 +22,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 SERVER_SCRIPT = REPO / "shells" / "start-server.sh"
 
 CONFIG = """conn = {{ ip = "127.0.0.1"; port = {port}; }};
-log = {{ log_file_name = "{log}"; log_level = "LOG_INFO"; max_log_size = "16M"; period_timeout = "20m"; access_log = {access_log}; }};
+log = {{ log_file_name = "{log}"; log_level = "LOG_INFO"; max_log_size = "{max_log}"; period_timeout = "{period}"; access_log = {access_log}; }};
 asset = {{ doc_root = "{doc_root}"; default_page = "index.html"; gzip = {gzip}; gzip_min_size = "1K"; gzip_cache_size = "32M"; }};
 http = {{ max_header_size = "{max_header}"; max_body_size = "{max_body}"; idle_timeout = "{idle}"; request_timeout = "{request}"; sweep_interval = "{sweep}"; }};
 db = {{ enabled = false; }};
@@ -85,8 +86,9 @@ def write_fixture(base):
 class Server:
     """One server instance with its own config file and log file.
 
-    overrides: {"gzip": bool, "access_log": bool}. Each instance uses a
-    per-port config/log filename so multiple instances coexist.
+    overrides: {"gzip": bool, "access_log": bool, "max_log_size": str,
+    "period_timeout": str}. Each instance uses a per-port config/log filename
+    so multiple instances coexist.
     """
 
     def __init__(self, base, site, port, overrides=None):
@@ -95,16 +97,28 @@ class Server:
         self.port = port
         self.overrides = overrides or {}
         self.config = base / ("common.%d.cfg" % port)
-        self.log_file = base / ("rtmsg.%d.log" % port)
+        self.stderr_log = base / ("stderr.%d.log" % port)
+        self._stderr_handle = None
+        self._readonly_dir = None
         self.proc = None
         self.exit_code = None
         self.exit_elapsed_ms = None
+        if self.overrides.get("log_readonly", False):
+            self._readonly_dir = base / ("ro-%d" % port)
+            self._readonly_dir.mkdir()
+            self.log_file = self._readonly_dir / "rtmsg.log"
+            self.log_file.touch()
+            os.chmod(self._readonly_dir, 0o555)
+        else:
+            self.log_file = base / ("rtmsg.%d.log" % port)
         self.config.write_text(
             CONFIG.format(
                 port=port,
                 log=str(self.log_file),
                 doc_root=str(site),
                 access_log="true" if self.overrides.get("access_log", True) else "false",
+                max_log=self.overrides.get("max_log_size", "16M"),
+                period=self.overrides.get("period_timeout", "20m"),
                 gzip="true" if self.overrides.get("gzip", False) else "false",
                 max_header=self.overrides.get("max_header_size", "16K"),
                 max_body=self.overrides.get("max_body_size", "10M"),
@@ -116,10 +130,11 @@ class Server:
         )
 
     def start(self):
+        self._stderr_handle = open(self.stderr_log, "wb")
         self.proc = subprocess.Popen(
             ["bash", str(SERVER_SCRIPT), "--config", str(self.config)],
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self._stderr_handle,
         )
         deadline = time.time() + 10
         while time.time() < deadline:
@@ -146,14 +161,25 @@ class Server:
         self.exit_elapsed_ms = (time.monotonic() - started) * 1000.0
         self.exit_code = self.proc.returncode
         self.proc = None
+        if self._stderr_handle is not None:
+            self._stderr_handle.close()
+            self._stderr_handle = None
         return self.exit_code, self.exit_elapsed_ms
 
     def stop(self):
         self.terminate()
+        if self._readonly_dir is not None:
+            os.chmod(self._readonly_dir, 0o755)
 
     def read_log(self):
         try:
             return self.log_file.read_text(errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def read_stderr(self):
+        try:
+            return self.stderr_log.read_text(errors="replace")
         except FileNotFoundError:
             return ""
 
@@ -564,6 +590,10 @@ def case_access_log(ctx):
     before = ctx.server.read_log()
     status, _, _ = http_request(ctx.port, "GET", "/index.html")
     assert status == 200, "status %s" % status
+    # INFO lines are batched and flushed by a later write once 1s has passed.
+    time.sleep(1.1)
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "status %s" % status
     deadline = time.time() + 2.0
     line = ""
     while time.time() < deadline:
@@ -582,6 +612,63 @@ def case_access_log_disabled(ctx):
     time.sleep(0.2)
     log = ctx.server.read_log()
     assert "ACCESS " not in log, log[-500:]
+
+
+def case_log_append_on_restart(ctx):
+    assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    ctx.server.terminate()
+    first = ctx.server.read_log()
+    assert "ACCESS " in first, first[-300:]
+
+    srv = Server(ctx.server.base, ctx.site, ctx.port, ctx.server.overrides)
+    srv.start()
+    try:
+        assert http_request(srv.port, "GET", "/index.html")[0] == 200
+        srv.terminate()
+        full = srv.read_log()
+    finally:
+        srv.stop()
+    assert full.startswith(first), "history lost after restart"
+    assert full.count("server start") >= 2, full
+
+
+def case_log_rotation_size(ctx):
+    for _ in range(40):
+        assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    ctx.server.terminate()
+
+    main_log = ctx.server.read_log()
+    backup = pathlib.Path(str(ctx.server.log_file) + ".1")
+    assert backup.exists(), "no rotated backup"
+    assert pathlib.Path(str(ctx.server.log_file) + ".2").exists(), "backup not shifted"
+    backup_text = backup.read_text(errors="replace")
+    assert "ACCESS " in backup_text, backup_text[-300:]
+    assert "log rotated" in main_log, main_log[-300:]
+    assert ctx.server.log_file.stat().st_size < 2 * 1024, \
+        ctx.server.log_file.stat().st_size
+
+
+def case_log_rotation_period(ctx):
+    assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    time.sleep(1.3)
+    assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    ctx.server.terminate()
+
+    backup = pathlib.Path(str(ctx.server.log_file) + ".1")
+    assert backup.exists(), "no rotated backup"
+    assert "ACCESS " in backup.read_text(errors="replace")
+    assert "log rotated (period)" in ctx.server.read_log()
+
+
+def case_log_rotation_failure(ctx):
+    for _ in range(40):
+        assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    time.sleep(0.2)
+    ctx.server.terminate()
+
+    stderr_text = ctx.server.read_stderr()
+    assert stderr_text.count("rotate log") <= 2, stderr_text[-500:]
+    assert ctx.server.read_log().count("ACCESS ") >= 40, "logging stopped after rotation failure"
 
 
 # --- shutdown -------------------------------------------------------------
@@ -651,6 +738,11 @@ CASES = [
     ("gzip-etag-differs", case_gzip_etag_differs, {"gzip": True}, True),
     ("gzip-304", case_gzip_304, {"gzip": True}, True),
     ("access-log-disabled", case_access_log_disabled, {"access_log": False}, True),
+    ("log-append-on-restart", case_log_append_on_restart, None, True),
+    ("log-rotation-size", case_log_rotation_size, {"max_log_size": "1K"}, True),
+    ("log-rotation-period", case_log_rotation_period, {"period_timeout": "1s"}, True),
+    ("log-rotation-failure", case_log_rotation_failure,
+     {"max_log_size": "1K", "log_readonly": True}, True),
     ("sigterm-graceful", case_sigterm_graceful, None, True),
     ("idle-shutdown-fast", case_idle_shutdown_fast, None, True),
 ]
