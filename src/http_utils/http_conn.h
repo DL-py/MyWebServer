@@ -50,11 +50,23 @@ private:
     long long requestStartMs_;
     bool requestActive_;
 
+    /* ACCESS metadata captured by the worker in process() and emitted by the
+       main thread once the response has been written to the socket. */
+    bool accessPending_;
+    std::string accessMethod_;
+    std::string accessUrl_;
+    std::string accessVersion_;
+    std::string accessIp_;
+    int accessStatus_;
+    int accessBodyBytes_;
+    long long accessStartMs_;
+
 public:
     enum class RequestCheck { Complete, NeedMore, Reject };
 
     HttpConn() : writePos_(0), sockfd(-1), linger(false), writePending_(false),
-                 rejectStatus_(0), lastActiveMs_(0), requestStartMs_(0), requestActive_(false) {}
+                 rejectStatus_(0), lastActiveMs_(0), requestStartMs_(0), requestActive_(false),
+                 accessPending_(false), accessStatus_(0), accessBodyBytes_(0), accessStartMs_(0) {}
     ~HttpConn() {}
 
 public:
@@ -82,5 +94,7 @@ public:
 private:
     void clearResponsePending();
     void resetConn();
+    void finishAccess(int sentBytes);
+    void clearAccess();
 };
 #endif

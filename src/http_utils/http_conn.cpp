@@ -1,6 +1,7 @@
 #include "http_conn.h"
 
 #include "http_protocol.hpp"
+#include "../logs/log_format.hpp"
 
 #include <chrono>
 #include <cctype>
@@ -126,6 +127,7 @@ void HttpConn::initConn(int fd, const sockaddr_in& addr)
     requestActive_ = false;
     lastActiveMs_ = nowMs();
     requestStartMs_ = 0;
+    clearAccess();
 
     int error = 0;
     socklen_t len = sizeof( error );
@@ -167,10 +169,16 @@ void HttpConn::resetConn()
     writeBuffer.clear();
     rejectStatus_ = 0;
     requestActive_ = false;
+    clearAccess();
 }
 
 void HttpConn::closeConn()
 {
+    if (accessPending_)
+    {
+        finishAccess(writePos_);
+    }
+    clearAccess();
     if(sockfd != -1)
     {
         clearResponsePending();
@@ -178,6 +186,33 @@ void HttpConn::closeConn()
         sockfd = -1;
         userCount--;
     }
+}
+
+void HttpConn::finishAccess(int sentBytes)
+{
+    if (!accessPending_)
+    {
+        return;
+    }
+    accessPending_ = false;
+    const long long elapsedMs = nowMs() - accessStartMs_;
+    LogRecord(logger, LogLevel::LOG_INFO,
+              "ACCESS %s %s %s %s %d %d %d %lldms\n",
+              accessIp_.c_str(), accessMethod_.c_str(), accessUrl_.c_str(),
+              accessVersion_.c_str(), accessStatus_, accessBodyBytes_, sentBytes,
+              elapsedMs > 0 ? elapsedMs : 0);
+}
+
+void HttpConn::clearAccess()
+{
+    accessPending_ = false;
+    accessMethod_.clear();
+    accessUrl_.clear();
+    accessVersion_.clear();
+    accessIp_.clear();
+    accessStatus_ = 0;
+    accessBodyBytes_ = 0;
+    accessStartMs_ = 0;
 }
 
 bool HttpConn::bufferRead()
@@ -244,6 +279,8 @@ bool HttpConn::bufferWrite()
             }
 
             LogRecord(logger, LogLevel::LOG_ERR, "close socket: write data to socket error.\n");
+            writePos_ = writePos;
+            finishAccess(writePos);
             return false;  // close connection
         }
 
@@ -256,6 +293,7 @@ bool HttpConn::bufferWrite()
         // send finish
         if (bytesToWrite <= 0)
         {
+            finishAccess(writePos);
             clearResponsePending();
             if (linger)
             {
@@ -273,7 +311,6 @@ bool HttpConn::bufferWrite()
 
 void HttpConn::process()
 {
-    const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     HttpRequest httpRequest;
     HttpResponse httpResponse;
 
@@ -328,26 +365,29 @@ void HttpConn::process()
 
     writeBuffer = std::move(parseBuffer);
 
-    if (logger.accessLogEnabled())
+    accessPending_ = logger.accessLogEnabled();
+    if (accessPending_)
     {
-        std::string url = httpRequest.getURL();
-        if (url.size() > 512)
+        accessMethod_ = httpRequest.getMethod();
+        if (accessMethod_.empty())
         {
-            url.resize(512);
+            accessMethod_ = "-";
         }
-        for (std::size_t i = 0; i < url.size(); ++i)
+        accessVersion_ = httpRequest.getVersion();
+        if (accessVersion_.empty())
         {
-            const unsigned char c = static_cast<unsigned char>(url[i]);
-            if (c < 0x20 || c == 0x7f)
-            {
-                url[i] = '?';
-            }
+            accessVersion_ = "-";
         }
-        const long long elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - started).count();
-        LogRecord(logger, LogLevel::LOG_INFO, "ACCESS %s %s %d %d %lldms\n",
-                  httpRequest.getMethod().c_str(), url.c_str(), httpResponse.getStatusCode(),
-                  static_cast<int>(httpResponse.getBody().size()), elapsedMs);
+        accessUrl_ = sanitizeLogField(httpRequest.getURL(), 512);
+        if (accessUrl_.empty())
+        {
+            accessUrl_ = "-";
+        }
+        accessStatus_ = httpResponse.getStatusCode();
+        accessBodyBytes_ = static_cast<int>(httpResponse.getBody().size());
+        char ip[INET_ADDRSTRLEN];
+        accessIp_ = inet_ntop(AF_INET, &address.sin_addr, ip, sizeof(ip)) ? ip : "-";
+        accessStartMs_ = nowMs();
     }
 
     const std::string conn = httpResponse.getHeader("Connection");

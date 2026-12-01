@@ -8,6 +8,7 @@
 #include "../http_utils/etag_cache.h"
 #include "../http_utils/gzip.hpp"
 #include "../http_utils/http_protocol.hpp"
+#include "../logs/log_format.hpp"
 
 namespace
 {
@@ -276,7 +277,8 @@ bool http_handler_simple::handler_pre(HttpRequest& req, HttpResponse& resp)
     }
     const char* url = urlStorage.c_str();
     int len = static_cast<int>(urlStorage.size());
-    LogRecord(logger, LogLevel::LOG_DEBUG, "request url: %s.\n", url);
+    const std::string safeUrl = sanitizeLogField(urlStorage, 512);
+    LogRecord(logger, LogLevel::LOG_DEBUG, "request url: %s.\n", safeUrl.c_str());
 
     if (len == 0)
     {

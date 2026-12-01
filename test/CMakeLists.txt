@@ -43,6 +43,8 @@ myweb_add_gtest(cgi_exec_args_test ${PROJECT_SOURCE_DIR}/src/handler/cgi_exec_ar
 
 myweb_add_gtest(etag_cache_test ${PROJECT_SOURCE_DIR}/src/http_utils/etag_cache.cpp)
 
+myweb_add_gtest(log_format_test ${PROJECT_SOURCE_DIR}/src/logs/log_format.cpp)
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(
   NAME integration.cgi_http_events

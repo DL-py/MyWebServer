@@ -9,6 +9,7 @@ docs/VERIFICATION.md documents the design only and must not duplicate logic.
 import http.client
 import os
 import pathlib
+import re
 import shutil
 import socket
 import stat
@@ -22,7 +23,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 SERVER_SCRIPT = REPO / "shells" / "start-server.sh"
 
 CONFIG = """conn = {{ ip = "127.0.0.1"; port = {port}; }};
-log = {{ log_file_name = "{log}"; log_level = "LOG_INFO"; max_log_size = "{max_log}"; period_timeout = "{period}"; access_log = {access_log}; }};
+log = {{ log_file_name = "{log}"; log_level = "{log_level}"; max_log_size = "{max_log}"; max_log_files = {max_log_files}; period_timeout = "{period}"; access_log = {access_log}; }};
 asset = {{ doc_root = "{doc_root}"; default_page = "index.html"; gzip = {gzip}; gzip_min_size = "1K"; gzip_cache_size = "32M"; }};
 http = {{ max_header_size = "{max_header}"; max_body_size = "{max_body}"; idle_timeout = "{idle}"; request_timeout = "{request}"; sweep_interval = "{sweep}"; }};
 db = {{ enabled = false; }};
@@ -117,7 +118,9 @@ class Server:
                 log=str(self.log_file),
                 doc_root=str(site),
                 access_log="true" if self.overrides.get("access_log", True) else "false",
+                log_level=self.overrides.get("log_level", "LOG_INFO"),
                 max_log=self.overrides.get("max_log_size", "16M"),
+                max_log_files=self.overrides.get("max_log_files", 3),
                 period=self.overrides.get("period_timeout", "20m"),
                 gzip="true" if self.overrides.get("gzip", False) else "false",
                 max_header=self.overrides.get("max_header_size", "16K"),
@@ -604,6 +607,22 @@ def case_access_log(ctx):
                 break
         time.sleep(0.05)
     assert "ACCESS " in line, line
+    entries = [entry for entry in line.splitlines()
+               if "ACCESS " in entry and " GET /index.html HTTP/1.1 200 " in entry]
+    assert entries, line
+    access = entries[-1]
+    assert re.match(r"^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\]", access), access
+    fields = access.split("ACCESS ", 1)[1].split()
+    assert len(fields) == 8, access
+    ip, method, url, version, status_code, body_bytes, sent_bytes, elapsed = fields
+    assert ip == "127.0.0.1", access
+    assert method == "GET", access
+    assert url == "/index.html", access
+    assert version == "HTTP/1.1", access
+    assert status_code == "200", access
+    assert int(body_bytes) == len("<html>index</html>"), access
+    assert int(sent_bytes) > 0, access
+    assert elapsed.endswith("ms"), access
 
 
 def case_access_log_disabled(ctx):
@@ -612,6 +631,26 @@ def case_access_log_disabled(ctx):
     time.sleep(0.2)
     log = ctx.server.read_log()
     assert "ACCESS " not in log, log[-500:]
+
+
+def case_log_injection(ctx):
+    raw = raw_request(
+        ctx.port, b"GET /%0AFAKE HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) in (200, 404), "status %s" % status_of(raw)
+    ctx.server.terminate()
+    log = ctx.server.read_log()
+    assert "request url:" in log, log[-300:]
+    assert "/?FAKE" in log, log[-300:]
+    assert "\nFAKE" not in log, log[-300:]
+
+
+def case_log_max_files(ctx):
+    for _ in range(40):
+        assert http_request(ctx.port, "GET", "/index.html")[0] == 200
+    ctx.server.terminate()
+    log_file = ctx.server.log_file
+    assert pathlib.Path(str(log_file) + ".1").exists(), "no rotated backup"
+    assert not pathlib.Path(str(log_file) + ".2").exists(), "kept more backups than configured"
 
 
 def case_log_append_on_restart(ctx):
@@ -739,6 +778,9 @@ CASES = [
     ("gzip-304", case_gzip_304, {"gzip": True}, True),
     ("access-log-disabled", case_access_log_disabled, {"access_log": False}, True),
     ("log-append-on-restart", case_log_append_on_restart, None, True),
+    ("log-injection", case_log_injection, {"log_level": "LOG_DEBUG"}, True),
+    ("log-max-files", case_log_max_files,
+     {"max_log_size": "1K", "max_log_files": 1}, True),
     ("log-rotation-size", case_log_rotation_size, {"max_log_size": "1K"}, True),
     ("log-rotation-period", case_log_rotation_period, {"period_timeout": "1s"}, True),
     ("log-rotation-failure", case_log_rotation_failure,

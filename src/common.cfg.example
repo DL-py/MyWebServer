@@ -9,6 +9,7 @@ log =
   log_file_name = "./rtmsg.log";
   log_level = "LOG_DEBUG";
   max_log_size = "16M"; /*16MB*/
+  max_log_files = 3; /* rotated backups kept as .1 .. .3 */
   period_timeout = "20m"; /* 20minutes. */
   access_log = true;
 }

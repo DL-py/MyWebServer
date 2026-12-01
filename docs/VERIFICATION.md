@@ -38,14 +38,15 @@
 | `config_test` | 数量/时间后缀解析、非法值与溢出 |
 | `cgi_exec_args_test` | CGI argv/envp 构建、移动后指针有效 |
 | `etag_cache_test` | ETag 引号格式、内容变化、缺失文件 |
+| `log_format_test` | 日志字段清洗、截断、UTC ISO8601 毫秒时间戳 |
 
-用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 70 个。
+用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 76 个。
 
 ## 4. L2 集成测试
 
 `test/integration_test.py` 对临时 `doc_root` 启动真实服务实例（随机端口、`db.enabled=false`），按需为不同配置或会终止进程的用例单独起实例。每个实例拥有独立配置与日志文件。
 
-共 43 个用例，按行为分组如下。
+共 45 个用例，按行为分组如下。
 
 ### 4.1 CGI
 
@@ -107,8 +108,10 @@
 
 | 用例 | 期望摘要 |
 |------|----------|
-| `access-log` | 请求产生 `ACCESS` 行（INFO 批量 flush，下一次写入或退出时落盘） |
+| `access-log` | 请求产生 `ACCESS` 行，含客户端 IP、协议、响应体字节、实际发送字节与 ISO8601 毫秒时间戳 |
 | `access-log-disabled` | 关闭后不产生 `ACCESS` 行 |
+| `log-injection` | `LOG_DEBUG` 下 `/%0AFAKE` 不产生伪造行，换行被替换为 `?` |
+| `log-max-files` | `max_log_files=1` 下只保留 `.1`，不产生 `.2` |
 | `log-append-on-restart` | 同路径重启后历史保留，且出现至少两次 `server start` 分隔行 |
 | `log-rotation-size` | `max_log_size=1K` 下产生 `.1` 与 `.2` 备份，主文件出现 `log rotated` 且大小受控 |
 | `log-rotation-period` | `period_timeout=1s` 到期后触发轮转，`.1` 与 `log rotated (period)` 出现 |

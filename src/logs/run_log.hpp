@@ -41,6 +41,7 @@ private:
     time_t lastRotateTime_;
     time_t lastFlushTime_;
     time_t periodTimeOut_;
+    int maxLogFiles_;
     bool rotationBlocked_;
     bool accessLog_;
 public:
@@ -59,6 +60,7 @@ private:
     void flushByLevel(const LogLevel& level, time_t now);
     bool writeLine(const char* text);
     bool ensureLogOpen();
+    void removeStaleBackups();
 };
 
 #define LogRecord(logger, level, format, ...) (logger).logRecord_((level), __FILE__, __func__, __LINE__, (format), ##__VA_ARGS__)

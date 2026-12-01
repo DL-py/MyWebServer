@@ -1,4 +1,5 @@
 #include "run_log.hpp"
+#include "log_format.hpp"
 
 #include <sys/stat.h>
 
@@ -7,7 +8,7 @@ extern MyConfig globalCFG;
 namespace
 {
 const time_t FLUSH_INTERVAL_SECONDS = 1;
-const int LOG_BACKUP_COUNT = 3;
+const int LOG_BACKUP_MAX = 100;
 }
 
 Logger::Logger()
@@ -20,6 +21,7 @@ Logger::Logger()
     lastRotateTime_ = 0;
     lastFlushTime_ = 0;
     periodTimeOut_ = 20 * 60;  /* 20 minutes. */
+    maxLogFiles_ = 3;
     rotationBlocked_ = false;
     accessLog_ = true;
 }
@@ -83,6 +85,29 @@ bool Logger::initLogger()
                 return false;
             }
         }
+
+        if (cfg.exists("log.max_log_files"))
+        {
+            const Setting& setting = cfg.lookup("log.max_log_files");
+            if (setting.getType() == Setting::TypeInt)
+            {
+                const int files = static_cast<int>(setting);
+                if (files >= 1 && files <= LOG_BACKUP_MAX)
+                {
+                    maxLogFiles_ = files;
+                }
+                else
+                {
+                    std::cerr << "invalid log.max_log_files, using default "
+                              << maxLogFiles_ << std::endl;
+                }
+            }
+            else
+            {
+                std::cerr << "invalid configuration type: log.max_log_files, using default "
+                          << maxLogFiles_ << std::endl;
+            }
+        }
     }
     catch(const SettingTypeException& tex)
     {
@@ -118,6 +143,7 @@ bool Logger::initLogger()
     char banner[128];
     int len = snprintf(banner, sizeof(banner), "===== server start =====\n");
     pthread_mutex_lock(&mutex_);
+    removeStaleBackups();
     if (len > 0)
     {
         writeLine(banner);
@@ -140,6 +166,7 @@ void Logger::printLogger()
         std::cerr << e.what() << '\n';
     }
     std::cout << std::left << std::setw(16) << "max log size: " << maxLogSize_ << std::endl;
+    std::cout << std::left << std::setw(16) << "max log files: " << maxLogFiles_ << std::endl;
     std::cout << std::left << std::setw(16) << "timeout period: " << periodTimeOut_ << std::endl;
 }
 
@@ -150,17 +177,6 @@ void Logger::printLogger()
 //     logRecord_(level, __FILE__, __func__, __LINE__, format, args);
 //     va_end(args);
 // }
-
-#define LOG_DATE_SIZE  64
-int logmsg_localtime(char* outtime, int outtime_size)
-{
-    time_t now = time(NULL);
-    struct tm time;
-    localtime_r(&now, &time);
-    int len = snprintf(outtime, outtime_size, "%4.4d/%2.2d/%2.2d/%2.2d:%2.2d:%2.2d", time.tm_year+1900, time.tm_mon+1, 
-            time.tm_mday, time.tm_hour, time.tm_min, time.tm_sec);
-    return len;
-}
 
 bool Logger::logRecord_(const LogLevel& level, const char* file, const char* func, int line, const char* format, ...)
 {
@@ -200,9 +216,13 @@ bool Logger::logRecord_(const LogLevel& level, const char* file, const char* fun
         }
     }
 
-    char curTime[LOG_DATE_SIZE];
-    int len = logmsg_localtime(curTime, LOG_DATE_SIZE);
-    (void)len;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+    {
+        ts.tv_sec = now;
+        ts.tv_nsec = 0;
+    }
+    const std::string curTime = formatLogTimestamp(ts.tv_sec, ts.tv_nsec / 1000000L);
 
     char threadName[maxThreadNameSize];
     threadName[0] = '\0';
@@ -212,7 +232,7 @@ bool Logger::logRecord_(const LogLevel& level, const char* file, const char* fun
         snprintf(threadName, maxThreadNameSize, "-");
     }
 
-    const int wrote = fprintf(logFD_, "[%s] [%s] [%s|%lu] [%s:%d|%s] ", curTime, converLogLevelToString(level).c_str(), threadName, tid, getFileName(file), line, func);
+    const int wrote = fprintf(logFD_, "[%s] [%s] [%s|%lu] [%s:%d|%s] ", curTime.c_str(), converLogLevelToString(level).c_str(), threadName, tid, getFileName(file), line, func);
     if (wrote > 0)
     {
         currentLogSize_ += static_cast<uint64_t>(wrote);
@@ -286,8 +306,8 @@ bool Logger::rotateLog(const char* reason)
         logFD_ = nullptr;
     }
 
-    /* Shift .1 -> .2 -> .3 so the newest backup stays at .1. */
-    for (int index = LOG_BACKUP_COUNT - 1; index >= 1; --index)
+    /* Shift .1 -> .2 -> ... so the newest backup stays at .1. */
+    for (int index = maxLogFiles_ - 1; index >= 1; --index)
     {
         const std::string from = filePath_ + "." + std::to_string(index);
         const std::string to = filePath_ + "." + std::to_string(index + 1);
@@ -370,6 +390,21 @@ bool Logger::ensureLogOpen()
         lastFlushTime_ = lastRotateTime_;
     }
     return true;
+}
+
+void Logger::removeStaleBackups()
+{
+    /* Reducing log.max_log_files leaves higher-numbered backups behind; prune
+       them at startup. The scan is bounded by LOG_BACKUP_MAX. */
+    for (int index = maxLogFiles_ + 1; index <= LOG_BACKUP_MAX; ++index)
+    {
+        const std::string path = filePath_ + "." + std::to_string(index);
+        if (remove(path.c_str()) != 0 && errno != ENOENT)
+        {
+            std::cerr << "remove stale log backup " << path << " failed: "
+                      << strerror(errno) << std::endl;
+        }
+    }
 }
 
 bool Logger::converStringToLogLevel(const std::string& logLevel)
