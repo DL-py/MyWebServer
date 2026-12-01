@@ -201,3 +201,156 @@ TEST(HttpRequestParser, LowercaseContentLengthIsRecognized)
     EXPECT_EQ(out.result, ParseResult::Ok);
     EXPECT_EQ(req.getBody(), "hello");
 }
+
+TEST(HttpRequestParser, AcceptsAbsoluteForm)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com/path HTTP/1.1\r\nHost: example.com\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path");
+}
+
+TEST(HttpRequestParser, AbsoluteFormKeepsPortOutOfPath)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com:8080/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path");
+}
+
+TEST(HttpRequestParser, AbsoluteFormKeepsQuery)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com/path?q=1 HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path?q=1");
+}
+
+TEST(HttpRequestParser, AbsoluteFormWithoutPathUsesRoot)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/");
+}
+
+TEST(HttpRequestParser, AbsoluteFormWithoutPathKeepsQuery)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com?q=1 HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/?q=1");
+}
+
+TEST(HttpRequestParser, AbsoluteFormSchemeIsCaseInsensitive)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET HTTP://example.com/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path");
+}
+
+TEST(HttpRequestParser, AcceptsHttpsAbsoluteForm)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET https://example.com/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path");
+}
+
+TEST(HttpRequestParser, AcceptsIpv6AbsoluteForm)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://[::1]:8080/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Ok);
+    EXPECT_EQ(req.getURL(), "/path");
+}
+
+TEST(HttpRequestParser, RejectsAbsoluteFormWithEmptyAuthority)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http:///path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsAbsoluteFormWithUserinfo)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://user@example.com/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsAbsoluteFormWithFragment)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET http://example.com/path#frag HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsNonHttpScheme)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET ftp://example.com/path HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsAuthorityForm)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "CONNECT example.com:443 HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsAsteriskForm)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "OPTIONS * HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsInvalidPercentEscapeWithoutCrash)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET /%ZZ HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsTruncatedPercentEscape)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET /%2 HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}
+
+TEST(HttpRequestParser, RejectsLonePercent)
+{
+    HttpRequest req;
+    const ParseOutcome out = parseRequest(
+        "GET /% HTTP/1.1\r\nHost: t\r\n\r\n", req);
+    EXPECT_EQ(out.result, ParseResult::Error);
+    EXPECT_TRUE(isBadRequest(out.status));
+}

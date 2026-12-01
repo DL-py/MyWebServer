@@ -2,6 +2,12 @@
 
 按日期记录真实功能变化节点，最新在前；架构说明见 `docs/MyWebServer.md`，验证流程见 `docs/VERIFICATION.md`。
 
+## 2026-12-01
+
+- 请求目标：支持 absolute-form（`http://` / `https://`），归一化为路径与查询后进入现有流程
+- 健壮性：非法 percent-encoding 返回 400，不再触发 assert
+- 测试：单元 70 个、集成 39 个用例
+
 ## 2026-11-30
 
 - 测试框架：googletest + CTest，CMake FetchContent 拉取 googletest 1.12.1，测试统一置于 `test/`

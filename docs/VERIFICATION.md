@@ -32,20 +32,20 @@
 | `gzip_cache_test` | 压缩、`Accept-Encoding` 协商、缓存键与淘汰 |
 | `http_protocol_test` | `Date`、RFC 850/asctime、Connection token 解析 |
 | `etag_cache_bound_test` | ETag 索引上限与淘汰 |
-| `http_request_parser_test` | 请求行/Header/Body 解析、URL 解码、三态与 `Content-Length` 校验 |
+| `http_request_parser_test` | 请求行/Header/Body 解析、request-target 归一化、URL 解码、三态与 `Content-Length` 校验 |
 | `http_message_test` | 请求/响应数据存取、状态码映射、方法白名单 |
 | `http_response_parser_test` | 状态行、`Content-Length`/`Date`、Connection 与 304 处理 |
 | `config_test` | 数量/时间后缀解析、非法值与溢出 |
 | `cgi_exec_args_test` | CGI argv/envp 构建、移动后指针有效 |
 | `etag_cache_test` | ETag 引号格式、内容变化、缺失文件 |
 
-用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 53 个。
+用例粒度：每个 `TEST` / `TEST_F` 由 `gtest_discover_tests` 注册为独立 CTest 用例，当前 70 个。
 
 ## 4. L2 集成测试
 
 `test/integration_test.py` 对临时 `doc_root` 启动真实服务实例（随机端口、`db.enabled=false`），按需为不同配置或会终止进程的用例单独起实例。每个实例拥有独立配置与日志文件。
 
-共 33 个用例，按行为分组如下。
+共 39 个用例，按行为分组如下。
 
 ### 4.1 CGI
 
@@ -132,6 +132,17 @@
 | `idle-shutdown-fast` | 空闲连接下退出 < 2s，`remaining connections: 0` |
 
 退出耗时只断言上界（< 2000ms），不锁定具体区间，以避免 CI 抖动造成假失败。
+
+### 4.11 请求目标
+
+| 用例 | 期望摘要 |
+|------|----------|
+| `absolute-form-static` | 绝对 URI 取静态页，正文与 origin-form 一致 |
+| `absolute-form-cgi` | 绝对 URI 调 CGI 正常执行 |
+| `absolute-form-traversal` | 绝对 URI 携带穿越仍被拒绝，不泄露根外文件 |
+| `absolute-form-query` | 绝对 URI 的查询串在 301 中保留 |
+| `asterisk-form-rejected` | `OPTIONS *` 返回 400 |
+| `invalid-percent-rejected` | 非法 percent 转义返回 400，服务仍可用 |
 
 ## 5. 手工验证层
 

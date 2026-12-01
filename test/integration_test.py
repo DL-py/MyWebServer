@@ -317,6 +317,64 @@ def case_dir_redirect(ctx):
     assert header(headers, "Location") == "/dir/", headers
 
 
+def raw_body(raw):
+    idx = raw.find(b"\r\n\r\n")
+    return raw[idx + 4:] if idx >= 0 else b""
+
+
+def case_absolute_form_static(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"GET http://example.com/index.html HTTP/1.1\r\n"
+        b"Host: example.com\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 200, "status %s" % status_of(raw)
+    _, _, body = http_request(ctx.port, "GET", "/index.html")
+    assert raw_body(raw).decode("utf-8", "replace") == body
+
+
+def case_absolute_form_cgi(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"GET http://example.com/echo.cgi?x=1 HTTP/1.1\r\n"
+        b"Host: example.com\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 200, "status %s" % status_of(raw)
+    assert b"method=GET" in raw
+
+
+def case_absolute_form_traversal(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"GET http://example.com/../../secret.txt HTTP/1.1\r\n"
+        b"Host: example.com\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) in (403, 404), "status %s" % status_of(raw)
+    assert b"outside-root" not in raw
+
+
+def case_absolute_form_query(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"GET http://example.com/dir?x=1 HTTP/1.1\r\n"
+        b"Host: example.com\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 301, "status %s" % status_of(raw)
+    assert b"Location: /dir/?x=1\r\n" in raw, raw[:200]
+
+
+def case_asterisk_form_rejected(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"OPTIONS * HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 400, "status %s" % status_of(raw)
+
+
+def case_invalid_percent_rejected(ctx):
+    raw = raw_request(
+        ctx.port,
+        b"GET /%ZZ HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+    assert status_of(raw) == 400, "status %s" % status_of(raw)
+    status, _, _ = http_request(ctx.port, "GET", "/index.html")
+    assert status == 200, "server unusable after bad escape: %s" % status
+
+
 def case_concurrency(ctx):
     results = []
     lock = threading.Lock()
@@ -567,6 +625,12 @@ CASES = [
     ("path-encoded-traversal", case_encoded_traversal, None, False),
     ("not-found-404", case_not_found, None, False),
     ("dir-redirect-301", case_dir_redirect, None, False),
+    ("absolute-form-static", case_absolute_form_static, None, False),
+    ("absolute-form-cgi", case_absolute_form_cgi, None, False),
+    ("absolute-form-traversal", case_absolute_form_traversal, None, False),
+    ("absolute-form-query", case_absolute_form_query, None, False),
+    ("asterisk-form-rejected", case_asterisk_form_rejected, None, False),
+    ("invalid-percent-rejected", case_invalid_percent_rejected, None, False),
     ("etag-identity-304", case_etag_identity_304, None, False),
     ("keepalive-reuse", case_keepalive_reuse, None, False),
     ("close-without-keepalive", case_close_without_keepalive, None, False),

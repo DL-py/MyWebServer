@@ -31,6 +31,106 @@ bool parseContentLengthValue(const std::string& text, std::size_t& value)
     value = parsed;
     return true;
 }
+
+/* request-target forms we accept (RFC 9112 3.2.2): origin-form and
+   absolute-form. authority-form (CONNECT) and asterisk-form (OPTIONS *)
+   are rejected, as this server implements neither tunnelling nor a
+   server-wide OPTIONS response. */
+struct RequestTarget
+{
+    bool ok;
+    std::string target;  /* normalized path[?query] */
+};
+
+bool isAuthorityChar(unsigned char c)
+{
+    return std::isalnum(c) || c == '-' || c == '.' || c == '_' || c == '~' ||
+           c == '%' || c == '[' || c == ']' || c == ':';
+}
+
+bool hasControlChar(const std::string& value)
+{
+    for (std::size_t i = 0; i < value.size(); ++i)
+    {
+        const unsigned char c = static_cast<unsigned char>(value[i]);
+        if (c < 0x21 || c == 0x7f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+RequestTarget normalizeRequestTarget(const std::string& raw)
+{
+    RequestTarget out;
+    out.ok = false;
+
+    if (raw.empty() || hasControlChar(raw))
+    {
+        return out;
+    }
+
+    if (raw[0] == '/')
+    {
+        out.ok = true;
+        out.target = raw;
+        return out;
+    }
+
+    const std::size_t schemeEnd = raw.find("://");
+    if (schemeEnd == std::string::npos)
+    {
+        return out;  /* authority-form or asterisk-form */
+    }
+
+    std::string scheme = raw.substr(0, schemeEnd);
+    for (std::size_t i = 0; i < scheme.size(); ++i)
+    {
+        scheme[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(scheme[i])));
+    }
+    if (scheme != "http" && scheme != "https")
+    {
+        return out;
+    }
+
+    const std::size_t restStart = schemeEnd + 3;
+    if (restStart >= raw.size() || raw.find('#') != std::string::npos)
+    {
+        return out;  /* empty target or a fragment, which is not allowed */
+    }
+
+    const std::size_t pathStart = raw.find_first_of("/?", restStart);
+    const std::string authority = raw.substr(
+        restStart, pathStart == std::string::npos ? std::string::npos : pathStart - restStart);
+
+    if (authority.empty() || authority.find('@') != std::string::npos)
+    {
+        return out;  /* empty authority or deprecated userinfo */
+    }
+    for (std::size_t i = 0; i < authority.size(); ++i)
+    {
+        if (!isAuthorityChar(static_cast<unsigned char>(authority[i])))
+        {
+            return out;
+        }
+    }
+
+    if (pathStart == std::string::npos)
+    {
+        out.target = "/";
+    }
+    else if (raw[pathStart] == '/')
+    {
+        out.target = raw.substr(pathStart);
+    }
+    else
+    {
+        out.target = "/" + raw.substr(pathStart);
+    }
+    out.ok = true;
+    return out;
+}
 }  // namespace
 
 HttpRequestParser::HttpRequestParser(std::string parserBuffer, std::size_t maxBodySize)
@@ -224,18 +324,16 @@ bool HttpRequestParser::parseRequestLine(HttpRequest& req, HttpResponse& resp)
         req.setMethod(method);
     }
 
-    std::string url = reqestLineFields[1];
-    if (url.find("http://") == 0)
+    const RequestTarget target = normalizeRequestTarget(reqestLineFields[1]);
+    if (!target.ok)
     {
-        url.erase(0, strlen("http://"));
+        resp.setStatusCodeAndMessage((int)HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
+        return false;
     }
-    
-    if (!url.empty() && url[0] == '/')
-    {
-        std::string& url_ = req.getURL();
-        urlDecode(url, url_);
-    }
-    else
+
+    std::string& url = req.getURL();
+    url.clear();
+    if (!urlDecode(target.target, url))
     {
         resp.setStatusCodeAndMessage((int)HttpResponseCode::HTTP_RESPONSE_CODE::BAD_REQUEST);
         return false;
@@ -301,48 +399,53 @@ bool HttpRequestParser::parseContent(HttpRequest& req, HttpResponse& resp)
     return true;
 }
 
-unsigned char fromHex(char ch)
+bool hexValue(char ch, unsigned char& value)
 {
-    unsigned char val;
-    if (isupper(ch))
+    if (ch >= '0' && ch <= '9')
     {
-        val = ch - 'A' + 10;
+        value = static_cast<unsigned char>(ch - '0');
     }
-    else if (islower(ch))
+    else if (ch >= 'A' && ch <= 'F')
     {
-        val = ch - 'a' + 10;
+        value = static_cast<unsigned char>(ch - 'A' + 10);
     }
-    else if (isdigit(ch))
+    else if (ch >= 'a' && ch <= 'f')
     {
-        val = ch - '0';
+        value = static_cast<unsigned char>(ch - 'a' + 10);
     }
     else
     {
-        assert(0);
+        return false;
     }
-    return val;
+    return true;
 }
 
 bool HttpRequestParser::urlDecode(const std::string& encode, std::string& decode)
 {
-    int size = encode.size();
+    const std::size_t size = encode.size();
 
-    for(int i = 0; i < size; i++)
+    for (std::size_t i = 0; i < size; ++i)
     {
         if (encode[i] == '+')
         {
+            /* Kept for backwards compatibility with form-style clients; a
+               literal '+' in a path is not a space per RFC 3986. */
             decode += ' ';
         }
-        else if(encode[i] == '%')
+        else if (encode[i] == '%')
         {
             if (i + 2 >= size)
             {
                 return false;
             }
-            unsigned char high = fromHex(encode[++i]);
-            unsigned char low = fromHex(encode[++i]);
-
-            decode += ((high << 4) + low);
+            unsigned char high = 0;
+            unsigned char low = 0;
+            if (!hexValue(encode[i + 1], high) || !hexValue(encode[i + 2], low))
+            {
+                return false;
+            }
+            decode += static_cast<char>((high << 4) | low);
+            i += 2;
         }
         else
         {

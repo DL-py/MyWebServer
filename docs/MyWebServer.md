@@ -281,6 +281,16 @@ class HttpResponse {
   PARSER_STATE_REQUESTLINE → PARSER_STATE_HEADER → PARSER_STATE_CONTENT
 ```
 
+**request-target 形式：**
+| 形式 | 示例 | 支持 |
+|------|------|------|
+| origin-form | `/a/b?x=1` | 是 |
+| absolute-form | `http://host:port/a/b`、`https://host/a/b` | 是，归一化为 `path[?query]` |
+| authority-form | `host:443` | 否，返回 400（不实现 CONNECT 隧道） |
+| asterisk-form | `*` | 否，返回 400（不实现服务器级 OPTIONS） |
+
+absolute-form 规则：scheme 大小写不敏感；authority 只校验不保存（本服务无虚拟主机）；空 path 视为 `/`；fragment 与 userinfo 拒绝；归一化后再做 URL 解码。
+
 **成员属性：**
 | 属性 | 类型 | 说明 |
 |------|------|------|
@@ -296,7 +306,7 @@ class HttpResponse {
 |------|------|------|
 | `Ok` | 请求完整 | 进入路由 |
 | `NeedMore` | 行或 body 未收齐 | 重新 arm `EPOLLIN`，不置错误码 |
-| `Error` | 语法错误或长度非法/超限 | 返回 4xx，不路由 |
+| `Error` | 语法错误、目标非法、长度非法/超限、percent 转义非法 | 返回 4xx，不路由 |
 
 **解析流程：**
 1. `parseRequestLine()` — 解析 `METHOD URL VERSION`
